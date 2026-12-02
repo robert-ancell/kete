@@ -2843,6 +2843,90 @@ test "the accessibility tree: roles, names, states and values of the widgets, an
     try testing.expectEqual(ui.Accessible.Tristate.true, again.objects[again.objects[0].children[3]].info.checked.?);
 }
 
+const LiveApp = struct {
+    status: []const u8,
+    alert: bool = false,
+    feed: []const u8 = "",
+
+    pub fn build(self: *const LiveApp, cx: *Context) Widget {
+        return cx.make(ui.Column{ .fill = false, .children = if (self.alert) cx.makeAll(.{
+            ui.Accessible{ .role = .status, .child = cx.make(ui.Text{ .text = self.status }) },
+            ui.Accessible{ .role = .region, .live = .polite, .child = cx.make(ui.Column{ .fill = false, .children = cx.makeAll(.{
+                ui.Accessible{ .role = .status, .child = cx.make(ui.Text{ .text = "inside" }) },
+                ui.Text{ .text = self.feed },
+            }) }) },
+            ui.Accessible{ .role = .alert, .label = "Battery low", .child = cx.make(ui.Text{ .text = "Battery low" }) },
+        }) else cx.makeAll(.{
+            ui.Accessible{ .role = .status, .child = cx.make(ui.Text{ .text = self.status }) },
+            ui.Accessible{ .role = .region, .live = .polite, .child = cx.make(ui.Column{ .fill = false, .children = cx.makeAll(.{
+                ui.Accessible{ .role = .status, .child = cx.make(ui.Text{ .text = "inside" }) },
+                ui.Text{ .text = self.feed },
+            }) }) },
+        }) });
+    }
+};
+
+/// A sink that notes what it is given.
+const Recorder = struct {
+    updates: u32 = 0,
+    removes: u32 = 0,
+    /// The last tree given.
+    tree: ?*const ui.accessibility.Tree = null,
+    said: std.ArrayList(u8) = .empty,
+
+    pub fn update(r: *Recorder, _: ?*const ui.accessibility.Tree, new: *const ui.accessibility.Tree) void {
+        r.updates += 1;
+        r.tree = new;
+    }
+    pub fn remove(r: *Recorder, _: *const ui.accessibility.Tree) void {
+        r.removes += 1;
+        r.tree = null;
+    }
+    pub fn announce(r: *Recorder, text: []const u8, live: ui.Accessible.Live) void {
+        r.said.print(testing.allocator, "{s}: {s}\n", .{ @tagName(live), text }) catch {};
+    }
+    /// What was said since last asked.
+    fn take(r: *Recorder, buf: []u8) []const u8 {
+        const n = @min(buf.len, r.said.items.len);
+        @memcpy(buf[0..n], r.said.items[0..n]);
+        r.said.clearRetainingCapacity();
+        return buf[0..n];
+    }
+};
+
+test "a sink is given each frame's tree, and told what live regions say as they change" {
+    const fira = try font.Font.init(fira_data);
+    const u = try ui.WindowUi.create(testing.allocator, testing.io, &fira);
+    var rec: Recorder = .{};
+    defer rec.said.deinit(testing.allocator);
+    u.shared.a11y = .of(&rec);
+    var buf: [256]u8 = undefined;
+
+    // What a window comes with is not said.
+    u.frame(400, 600, 0, LiveApp{ .status = "Ready" });
+    try testing.expectEqual(@as(u32, 1), rec.updates);
+    try testing.expectEqualStrings("", rec.take(&buf));
+    try testing.expectEqual(ui.accessibility.window_id, rec.tree.?.objects[0].id);
+    // Nor what has not changed.
+    u.frame(400, 600, 1, LiveApp{ .status = "Ready" });
+    try testing.expectEqualStrings("", rec.take(&buf));
+    // A status, politely, as it changes; a live region once, with what is
+    // in it (a region in it not told again).
+    u.frame(400, 600, 2, LiveApp{ .status = "Saved", .feed = "Ada joined" });
+    try testing.expectEqualStrings("polite: Saved\npolite: inside Ada joined\n", rec.take(&buf));
+    // An alert as it comes, at once (its name and text the same, said once).
+    u.frame(400, 600, 3, LiveApp{ .status = "Saved", .feed = "Ada joined", .alert = true });
+    try testing.expectEqualStrings("assertive: Battery low\n", rec.take(&buf));
+    // And what the app says itself.
+    u.announce("Copied", .polite);
+    u.announce("nothing", .off);
+    try testing.expectEqualStrings("polite: Copied\n", rec.take(&buf));
+    try testing.expectEqual(@as(u32, 4), rec.updates);
+    // The window gone, its tree is taken back.
+    u.destroy();
+    try testing.expectEqual(@as(u32, 1), rec.removes);
+}
+
 const FocusApp = struct {
     pressed: *u32,
     checked: *bool,

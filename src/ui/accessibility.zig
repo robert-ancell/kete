@@ -4,9 +4,10 @@
 //! guidance is written in): each has a role (`button`, `checkbox`,
 //! `slider`…) and ARIA's states and properties (`label`, `checked`,
 //! `expanded`, `valuenow`…), named as ARIA names them without "aria-".
-//! It is made from the widgets after each frame and given to the
-//! platform's accessibility API as the W3C's Core Accessibility API
-//! Mappings say: on Linux, AT-SPI (`atspi.zig`).
+//! It is made from the widgets after each frame and given to a `Sink`:
+//! the platform's accessibility API, as the W3C's Core Accessibility API
+//! Mappings say (on Linux, AT-SPI: `atspi.zig`), or one a custom backend
+//! gives (`App.Options.accessibility`), for a screen reader of its own.
 //!
 //! Kete's widgets say what they are (`pub fn accessible(self, n) ?Info`).
 //! Others, and the app's own, are described with `Accessible`:
@@ -28,6 +29,7 @@
 //! technologies can do with it (press it, set its value).
 
 const std = @import("std");
+const window_mod = @import("window");
 const geometry = @import("geometry.zig");
 const widget = @import("widget.zig");
 
@@ -169,6 +171,15 @@ pub const OrientationKind = enum {
     vertical,
 };
 
+/// How changes to a live region are told (`aria-live`): not at all, when
+/// nothing else is being said, or at once (interrupting what is).
+pub const LiveKind = enum {
+    off,
+    polite,
+    assertive,
+};
+
+
 /// Sets an object's value (for assistive technologies that move a slider).
 pub const ValueSetter = struct {
     ctx: *anyopaque,
@@ -228,6 +239,10 @@ pub const Info = struct {
     busy: bool = false,
     /// Whether it blocks what is behind it, as a dialog does (`aria-modal`).
     modal: bool = false,
+    /// Whether what changes in it is told as it changes (`aria-live`):
+    /// if not given, as its role says (an `alert` at once, a `status` or
+    /// `log` politely; see `liveness`).
+    live: ?LiveKind = null,
     /// Whether a text box takes more than one line (`aria-multiline`).
     multiline: bool = false,
     /// Whether it lies across or up and down (`aria-orientation`).
@@ -271,6 +286,8 @@ pub const Accessible = struct {
     pub const Popup = PopupKind;
     /// Which way something lies.
     pub const Orientation = OrientationKind;
+    /// How changes are told.
+    pub const Live = LiveKind;
 
     /// What it is; null to describe the widgets in it instead.
     role: ?RoleKind = null,
@@ -306,6 +323,8 @@ pub const Accessible = struct {
     busy: ?bool = null,
     /// Whether it blocks what is behind it, as a dialog does (`aria-modal`).
     modal: ?bool = null,
+    /// Whether what changes in it is told as it changes (`aria-live`).
+    live: ?LiveKind = null,
     /// Whether a text box takes more than one line (`aria-multiline`).
     multiline: ?bool = null,
     /// Whether it lies across or up and down (`aria-orientation`).
@@ -553,5 +572,167 @@ const Builder = struct {
         if (has_focus) b.focused_index = index;
         if (presentational) return;
         for (n.children.items) |ch| try b.walk(ch, index, .{});
+    }
+};
+
+/// How changes in `o` are told (`aria-live`): as it says, or else as its
+/// role does (ARIA's implicit values).
+pub fn liveness(o: *const Object) LiveKind {
+    return o.info.live orelse switch (o.info.role) {
+        .alert => .assertive,
+        .status, .log => .polite,
+        else => .off,
+    };
+}
+
+/// What `t`'s object at `index` and those in it say, one after another
+/// (their names and text), for announcing a live region.
+pub fn spokenText(gpa: std.mem.Allocator, t: *const Tree, index: u32) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try appendSpoken(gpa, &out, t, index);
+    return out.toOwnedSlice(gpa);
+}
+
+fn appendSpoken(gpa: std.mem.Allocator, out: *std.ArrayList(u8), t: *const Tree, index: u32) error{OutOfMemory}!void {
+    const o = &t.objects[index];
+    for ([_][]const u8{ o.info.label, o.info.text orelse "" }) |part| {
+        const said = std.mem.trim(u8, part, " \t\n");
+        if (said.len == 0) continue;
+        // The same said twice (a text's label is its text) is said once.
+        if (std.mem.endsWith(u8, out.items, said)) continue;
+        if (out.items.len > 0) try out.append(gpa, ' ');
+        try out.appendSlice(gpa, said);
+    }
+    for (o.children) |c| try appendSpoken(gpa, out, t, c);
+}
+
+/// What is to be announced from one frame to the next: each live region
+/// (the outermost, where one is in another) whose words changed, saying
+/// them; and each alert that has come, saying it.
+pub fn announcements(gpa: std.mem.Allocator, old: ?*const Tree, new: *const Tree, sink: Sink) error{OutOfMemory}!void {
+    for (new.objects, 0..) |*o, i| {
+        const live = liveness(o);
+        if (live == .off) continue;
+        if (inLiveRegion(new, o)) continue;
+        const was = if (old) |t| t.find(o.id) else null;
+        // A region come with the window, or come since, is not told
+        // (only what changes in it), except an alert.
+        if (was == null and (old == null or o.info.role != .alert)) continue;
+        const now = try spokenText(gpa, new, @intCast(i));
+        defer gpa.free(now);
+        if (now.len == 0) continue;
+        if (was) |w| {
+            const before = try spokenText(gpa, old.?, old.?.indexOf(w.id).?);
+            defer gpa.free(before);
+            if (std.mem.eql(u8, before, now)) continue;
+        }
+        sink.announce(now, live);
+    }
+}
+
+/// Whether one of `o`'s ancestors is a live region (which tells what
+/// changes in it, `o` included).
+fn inLiveRegion(t: *const Tree, o: *const Object) bool {
+    var p = o.parent;
+    while (p) |i| : (p = t.objects[i].parent) {
+        if (liveness(&t.objects[i]) != .off) return true;
+    }
+    return false;
+}
+
+/// Where the UI goes to be read: the platform's assistive technologies'
+/// connection (AT-SPI's, on Linux), or a custom backend's own (given as
+/// `App.Options.accessibility`: a screen reader of its own, say).
+///
+/// Each window's tree is given after each frame (`update`, with the one
+/// before it, to tell what changed), and stays good until the next
+/// `update` of that window, or its `remove`. What an assistive technology
+/// asks to be done (`Info.activate`, `Info.set_value`) is done in
+/// `dispatch`, which the app calls in its step when `source` is readable
+/// (or each step, without a `source`).
+pub const Sink = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        update: *const fn (ptr: *anyopaque, old: ?*const Tree, new: *const Tree) void,
+        remove: *const fn (ptr: *anyopaque, t: *const Tree) void,
+        announce: *const fn (ptr: *anyopaque, text: []const u8, live: LiveKind) void,
+        source: ?*const fn (ptr: *anyopaque) window_mod.Source = null,
+        dispatch: ?*const fn (ptr: *anyopaque) bool = null,
+        close: ?*const fn (ptr: *anyopaque) void = null,
+    };
+
+    /// A sink of `ptr`'s, a pointer to a type with
+    ///
+    ///     update(self, old: ?*const Tree, new: *const Tree) void
+    ///     remove(self, t: *const Tree) void
+    ///     announce(self, text: []const u8, live: LiveKind) void
+    ///
+    /// and if it has them, `source(self) window.Source`, `dispatch(self)
+    /// bool` (true if it did something: the UI needs a frame) and
+    /// `close(self) void` (for kete to let it go, when kete made it).
+    pub fn of(ptr: anytype) Sink {
+        const T = @typeInfo(@TypeOf(ptr)).pointer.child;
+        const S = struct {
+            fn self(p: *anyopaque) *T {
+                return @ptrCast(@alignCast(p));
+            }
+            fn updateOf(p: *anyopaque, old: ?*const Tree, new: *const Tree) void {
+                self(p).update(old, new);
+            }
+            fn removeOf(p: *anyopaque, t: *const Tree) void {
+                self(p).remove(t);
+            }
+            fn announceOf(p: *anyopaque, text: []const u8, live: LiveKind) void {
+                self(p).announce(text, live);
+            }
+            fn sourceOf(p: *anyopaque) window_mod.Source {
+                return self(p).source();
+            }
+            fn dispatchOf(p: *anyopaque) bool {
+                return self(p).dispatch();
+            }
+            fn closeOf(p: *anyopaque) void {
+                self(p).close();
+            }
+            const vtable: VTable = .{
+                .update = updateOf,
+                .remove = removeOf,
+                .announce = announceOf,
+                .source = if (@hasDecl(T, "source")) sourceOf else null,
+                .dispatch = if (@hasDecl(T, "dispatch")) dispatchOf else null,
+                .close = if (@hasDecl(T, "close")) closeOf else null,
+            };
+        };
+        return .{ .ptr = ptr, .vtable = &S.vtable };
+    }
+
+    pub fn update(s: Sink, old: ?*const Tree, new: *const Tree) void {
+        s.vtable.update(s.ptr, old, new);
+    }
+
+    pub fn remove(s: Sink, t: *const Tree) void {
+        s.vtable.remove(s.ptr, t);
+    }
+
+    pub fn announce(s: Sink, text: []const u8, live: LiveKind) void {
+        if (live == .off or text.len == 0) return;
+        s.vtable.announce(s.ptr, text, live);
+    }
+
+    pub fn source(s: Sink) ?window_mod.Source {
+        const f = s.vtable.source orelse return null;
+        return f(s.ptr);
+    }
+
+    pub fn dispatch(s: Sink) bool {
+        const f = s.vtable.dispatch orelse return false;
+        return f(s.ptr);
+    }
+
+    pub fn close(s: Sink) void {
+        if (s.vtable.close) |f| f(s.ptr);
     }
 };

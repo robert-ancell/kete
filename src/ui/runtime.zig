@@ -156,9 +156,12 @@ pub const SharedResources = struct {
     /// `waker`), and set (as it might be read by a window's wait first).
     wake: ?sys.Wake = null,
     woken: std.atomic.Value(bool) = .init(false),
-    /// The connection to assistive technologies (once a window's
-    /// `enableAccessibility` has made it).
-    a11y: ?*atspi.Bridge = null,
+    /// Where the UI goes to be read (see `accessibility.Sink`): the app's
+    /// (`App.Options.accessibility`), or AT-SPI's, once a window's
+    /// `enableAccessibility` has connected to it.
+    a11y: ?accessibility.Sink = null,
+    /// Whether `a11y` is kete's own (AT-SPI's), to close.
+    owns_a11y: bool = false,
     /// The next id for an object of the accessibility tree (unique in the
     /// app: each window's tree is offered with the others').
     a11y_next_id: u32 = accessibility.window_id,
@@ -311,7 +314,7 @@ pub const SharedResources = struct {
         s.uis.deinit(s.gpa);
         s.images.deinit();
         if (s.wake) |*x| x.deinit();
-        if (has_atspi) if (s.a11y) |b| b.close();
+        if (s.owns_a11y) if (s.a11y) |x| x.close();
         s.local_clipboard.deinit(s.gpa);
         if (s.owns_renderer) if (s.renderer) |r| r.deinit();
         s.atlas.deinit();
@@ -660,10 +663,10 @@ pub const WindowUi = struct {
         if (ui.owns_shared) if (ui.win) |w| {
             if (ui.images.waitSource()) |src| w.watch(src, false);
             if (shared.wakeSource()) |src| w.watch(src, false);
-            if (has_atspi) if (shared.a11y) |b| w.watch(b.source(), false);
+            if (shared.a11y) |x| if (x.source()) |src| w.watch(src, false);
         };
         if (ui.a11y_tree) |t| {
-            if (has_atspi) if (shared.a11y) |b| b.remove(t);
+            if (shared.a11y) |x| x.remove(t);
             t.deinit();
             ui.gpa.destroy(t);
         }
@@ -1009,22 +1012,35 @@ pub const WindowUi = struct {
         ui.updateAccessibility();
     }
 
-    /// Offers the UI to assistive technologies (screen readers) over
-    /// AT-SPI, if the desktop has its bus (and `NO_AT_BRIDGE` is not set).
-    /// Without it, nothing is offered; it can be tried again.
+    /// Offers the UI to assistive technologies (screen readers): to the
+    /// app's own `accessibility.Sink`, if it gave one, or else over AT-SPI,
+    /// if the desktop has its bus (and `NO_AT_BRIDGE` is not set). Without
+    /// either, nothing is offered; it can be tried again.
     pub fn enableAccessibility(ui: *WindowUi, environ: std.process.Environ) void {
+        if (ui.shared.a11y != null) {
+            ui.needs_frame = true;
+            return;
+        }
         if (!has_atspi) return;
-        if (ui.shared.a11y != null) return;
         if (envIs(environ, "NO_AT_BRIDGE", "1")) return;
         const title = if (ui.win) |w| w.title() else "";
-        ui.shared.a11y = atspi.Bridge.connect(ui.gpa, ui.io, environ, title) catch null;
+        const bridge = atspi.Bridge.connect(ui.gpa, ui.io, environ, title) catch return;
+        ui.shared.a11y = .of(bridge);
+        ui.shared.owns_a11y = true;
         ui.needs_frame = true;
+    }
+
+    /// Has assistive technologies say `text` (as `live` says: politely,
+    /// when nothing else is being said, or at once), as a live region's
+    /// change is: "Saved", "3 new messages". Nothing, if nothing reads
+    /// the UI.
+    pub fn announce(ui: *WindowUi, text: []const u8, live: accessibility.LiveKind) void {
+        if (ui.shared.a11y) |x| x.announce(text, live);
     }
 
     /// The tree of the frame just made, offered (and what changed in it
     /// told), if it is offered at all.
     fn updateAccessibility(ui: *WindowUi) void {
-        if (!has_atspi) return;
         const b = ui.shared.a11y orelse return;
         const root = ui.root orelse return;
         var extra: [3]*Node = undefined;
@@ -1046,6 +1062,8 @@ pub const WindowUi = struct {
             return;
         };
         b.update(old, tree);
+        // What changed in live regions, said.
+        accessibility.announcements(ui.gpa, old, tree, b) catch {};
         ui.a11y_tree = tree;
         if (old) |t| {
             t.deinit();
@@ -1056,7 +1074,6 @@ pub const WindowUi = struct {
     /// Answers assistive technologies' calls; true if one did something
     /// (pressed a button), so a frame is needed.
     pub fn dispatchAccessibility(ui: *WindowUi) bool {
-        if (!has_atspi) return false;
         const b = ui.shared.a11y orelse return false;
         const acted = b.dispatch();
         if (acted) ui.needs_frame = true;
@@ -2350,6 +2367,10 @@ pub const App = struct {
         /// which stays the caller's to close after the app; the system's
         /// own (a `window.NativeDisplay`) if null.
         display: ?window_mod.Display = null,
+        /// Where its UI goes to be read (a custom backend's screen reader,
+        /// say; see `accessibility.Sink`), which stays the caller's; AT-SPI,
+        /// on Linux, if null.
+        accessibility: ?accessibility.Sink = null,
         on_quit_request: OnQuitRequest = .ignore,
         on_last_window_closed: OnLastWindowClosed = .ignore,
     };
@@ -2413,6 +2434,7 @@ pub const App = struct {
         errdefer if (owns_display) display.close();
         const shared = try SharedResources.createWithFonts(gpa, io, environ, .{ .data = options.font_data, .path = options.font_path, .emoji_path = options.emoji_font_path, .fallback_paths = options.fallback_font_paths });
         errdefer shared.destroy();
+        shared.a11y = options.accessibility;
         const a = try gpa.create(App);
         a.* = .{
             .gpa = gpa,
@@ -2427,6 +2449,11 @@ pub const App = struct {
             .trace = envIs(environ, "KETE_TRACE", "1"),
         };
         return a;
+    }
+
+    /// Has assistive technologies say `text` (see `WindowUi.announce`).
+    pub fn announce(a: *App, text: []const u8, live: accessibility.LiveKind) void {
+        if (a.shared.a11y) |x| x.announce(text, live);
     }
 
     /// Something to wake the app's windows for a frame from another thread or
@@ -2450,7 +2477,7 @@ pub const App = struct {
         a.windows.deinit(a.gpa);
         if (a.watching_images) if (a.shared.images.waitSource()) |src| a.display.watch(src, false);
         if (a.watching_wake) if (a.shared.wakeSource()) |src| a.display.watch(src, false);
-        if (has_atspi and a.watching_a11y) if (a.shared.a11y) |b| a.display.watch(b.source(), false);
+        if (a.watching_a11y) if (a.shared.a11y) |x| if (x.source()) |src| a.display.watch(src, false);
         a.shared.destroy();
         if (a.owns_display) a.display.close();
         a.gpa.destroy(a);
@@ -2607,8 +2634,8 @@ pub const App = struct {
             a.display.watch(src, true);
             a.watching_wake = true;
         };
-        if (has_atspi and !a.watching_a11y) if (a.shared.a11y) |b| {
-            a.display.watch(b.source(), true);
+        if (!a.watching_a11y) if (a.shared.a11y) |x| if (x.source()) |src| {
+            a.display.watch(src, true);
             a.watching_a11y = true;
         };
         // Not waiting at all if a window has a frame to draw now, or else
@@ -2626,7 +2653,7 @@ pub const App = struct {
         var all = false;
         if (a.shared.images.collect()) all = true;
         if (a.shared.takeWakes()) all = true;
-        if (has_atspi) if (a.shared.a11y) |b| if (b.dispatch()) {
+        if (a.shared.a11y) |x| if (x.dispatch()) {
             all = true;
         };
         if (a.followSystem()) a.applyTheme();

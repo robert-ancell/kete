@@ -102,6 +102,8 @@ pub const IconName = ui.IconName;
 pub const Image = ui.Image;
 pub const QrCode = ui.QrCode;
 pub const Accessible = ui.Accessible;
+/// What the UI is to assistive technologies, and where it goes (`accessibility.Sink`).
+pub const accessibility = ui.accessibility;
 pub const MapView = ui.MapView;
 pub const MapSource = ui.MapSource;
 pub const MapStyle = ui.MapStyle;

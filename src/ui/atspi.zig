@@ -187,6 +187,19 @@ pub const Bridge = struct {
         }
     }
 
+    /// Has assistive technologies say `text` (AT-SPI's announcement, which
+    /// Orca says), politely or at once.
+    pub fn announce(b: *Bridge, said: []const u8, live: a11y.LiveKind) void {
+        // AT-SPI's politeness: ATSPI_LIVE_POLITE 1, ATSPI_LIVE_ASSERTIVE 2.
+        const politeness: i32 = switch (live) {
+            .off => return,
+            .polite => 1,
+            .assertive => 2,
+        };
+        const window = if (b.trees.items.len > 0) b.trees.items[0].objects[0].id else 0;
+        b.event(window, "org.a11y.atspi.Event.Object", "Announcement", "", politeness, .{ .string = said });
+    }
+
     /// Says that the window whose tree `t` is (its last frame's) is gone.
     pub fn remove(b: *Bridge, t: *const Tree) void {
         const i = std.mem.indexOfScalar(*const Tree, b.trees.items, t) orelse return;
@@ -1553,6 +1566,18 @@ test "the bridge answers AT-SPI's calls from the tree, and says what changed" {
         const r = try ask(&peer, b, object_prefix ++ "21", "org.a11y.atspi.Accessible", "GetRole", "", "");
         defer gpa.free(r.bytes);
         try testing.expectEqual(dbus.MessageType.@"error", r.msg().header.type);
+    }
+    // Something said: AT-SPI's announcement, from the window, assertive.
+    b.announce("Battery low", .assertive);
+    {
+        const said = try peer.next();
+        defer gpa.free(said);
+        const am = try dbus.decode(said);
+        try testing.expectEqualStrings("Announcement", am.header.member.?);
+        try testing.expectEqualStrings(object_prefix ++ "1", am.header.path.?);
+        var ar = am.reader();
+        _ = try ar.string();
+        try testing.expectEqual(@as(i32, 2), try ar.int32());
     }
 }
 
