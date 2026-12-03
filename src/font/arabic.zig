@@ -1,10 +1,10 @@
 //! Arabic letters joined: each takes the form (isolated, final, initial or
 //! medial) its neighbours call for, as Unicode's Arabic Presentation
-//! Forms-B have them (which fonts such as Noto Sans Arabic map), and lam
-//! with alef makes their ligature. This is what a shaper's `init`,
-//! `medi`, `fina` and `rlig` features do, for the letters Arabic itself
-//! has (not those of Persian or Urdu, and without the font's own
-//! contextual forms). Marks (harakat) between letters are passed over.
+//! Forms-A and B have them (which fonts such as Noto Sans Arabic map), and
+//! lam with alef makes their ligature. This is what a shaper's `init`,
+//! `medi`, `fina` and `rlig` features do, for the letters of Arabic, Urdu
+//! and Persian (without the font's own contextual forms). Marks (harakat)
+//! between letters are passed over.
 
 const std = @import("std");
 
@@ -21,7 +21,31 @@ const forms = [_]u16{
     0xFEEF, 0xFEF1, // ى ي
 };
 
+/// The other letters Urdu and Persian write with: each one's first
+/// presentation form, in Forms-A, and how it joins.
+fn extra(c: u21) ?struct { form: u21, joining: Joining } {
+    return switch (c) {
+        0x067E => .{ .form = 0xFB56, .joining = .dual }, // پ
+        0x0679 => .{ .form = 0xFB66, .joining = .dual }, // ٹ
+        0x0686 => .{ .form = 0xFB7A, .joining = .dual }, // چ
+        0x0688 => .{ .form = 0xFB88, .joining = .right }, // ڈ
+        0x0698 => .{ .form = 0xFB8A, .joining = .right }, // ژ
+        0x0691 => .{ .form = 0xFB8C, .joining = .right }, // ڑ
+        0x06A9 => .{ .form = 0xFB8E, .joining = .dual }, // ک
+        0x06AF => .{ .form = 0xFB92, .joining = .dual }, // گ
+        // Noon ghunna has only its isolated and final forms.
+        0x06BA => .{ .form = 0xFB9E, .joining = .right }, // ں
+        0x06C1 => .{ .form = 0xFBA6, .joining = .dual }, // ہ
+        0x06BE => .{ .form = 0xFBAA, .joining = .dual }, // ھ
+        0x06D2 => .{ .form = 0xFBAE, .joining = .right }, // ے
+        0x06D3 => .{ .form = 0xFBB0, .joining = .right }, // ۓ
+        0x06CC => .{ .form = 0xFBFC, .joining = .dual }, // ی
+        else => null,
+    };
+}
+
 fn joining(c: u21) Joining {
+    if (extra(c)) |e| return e.joining;
     return switch (c) {
         0x0621 => .none,
         0x0622...0x0625, 0x0627, 0x0629, 0x062F...0x0632, 0x0648, 0x0649 => .right,
@@ -35,7 +59,7 @@ fn joining(c: u21) Joining {
 
 /// Whether `c` is a letter this joins.
 pub fn joins(c: u21) bool {
-    return c >= 0x0621 and c <= 0x064A and forms[c - 0x0621] != 0;
+    return c >= 0x0621 and c <= 0x064A and forms[c - 0x0621] != 0 or extra(c) != null;
 }
 
 /// The form of the letter at `start` in `text` (ending at `end`), and
@@ -54,7 +78,7 @@ pub fn shape(text: []const u8, start: usize, end: usize) struct { cp: u21, end: 
         };
         if (lig) |l| return .{ .cp = l + @intFromBool(after_prev), .end = end + (std.unicode.utf8CodepointSequenceLength(a) catch 2) };
     };
-    const base: u21 = forms[c - 0x0621];
+    const base: u21 = if (extra(c)) |e| e.form else forms[c - 0x0621];
     const t = joining(c);
     const prev = after_prev and (t == .right or t == .dual);
     const next = t == .dual and joinsAfter(text, end);
@@ -133,6 +157,12 @@ test "letters take the forms their neighbours call for" {
     try testing.expectEqualSlices(u21, &.{ 0xFE8F, ' ', 0xFE8F }, shapeAll("ب ب", &buf));
     // Lam-alef: "سلام" is initial sin, final lam-alef, isolated mim.
     try testing.expectEqualSlices(u21, &.{ 0xFEB3, 0xFEFC, 0xFEE1 }, shapeAll("سلام", &buf));
+    // Urdu's letters: "پاکستان" is initial pe, final alef, initial kaf,
+    // medial sin, medial te, final alef, isolated nun.
+    try testing.expectEqualSlices(u21, &.{ 0xFB58, 0xFE8E, 0xFB90, 0xFEB4, 0xFE98, 0xFE8E, 0xFEE5 }, shapeAll("پاکستان", &buf));
+    // "ہے": initial heh goal, final yeh barree; "میں" ends in noon ghunna.
+    try testing.expectEqualSlices(u21, &.{ 0xFBA8, 0xFBAF }, shapeAll("ہے", &buf));
+    try testing.expectEqualSlices(u21, &.{ 0xFEE3, 0xFBFF, 0xFB9F }, shapeAll("میں", &buf));
     // Marks are passed over: "بَت" joins.
     try testing.expectEqualSlices(u21, &.{ 0xFE91, 0x064E, 0xFE96 }, shapeAll("بَت", &buf));
 }
