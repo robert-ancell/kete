@@ -357,7 +357,10 @@ pub const Layout = struct {
             var d = d_in;
             const start = l.at;
             l.at = d.next_at;
-            if (d.cp == 0xfe0e or d.cp == 0xfe0f or d.cp == 0x200d) continue;
+            // Variation selectors and joiners shape the letters around
+            // them (a non-joiner keeps Persian's letters apart) but show
+            // nothing themselves.
+            if (d.cp == 0xfe0e or d.cp == 0xfe0f or d.cp == 0x200c or d.cp == 0x200d) continue;
             const before = l.last;
             l.last = d.cp;
             // Indic syllables, shaped together.
@@ -632,6 +635,13 @@ test "drawing text into a canvas" {
     const cached = cache.map.count();
     _ = try draw(canvas, &cache, style, 2, 28, "Kete AV");
     try testing.expectEqual(cached, cache.map.count());
+}
+
+test "joiners take no space" {
+    const f = try Font.init(fira);
+    const style: Style = .{ .font = &f, .size = 16 };
+    try testing.expectApproxEqAbs(measure(style, "ab"), measure(style, "a\u{200c}b"), 0.001);
+    try testing.expectApproxEqAbs(measure(style, "ab"), measure(style, "a\u{200d}b"), 0.001);
 }
 
 test "invalid UTF-8 draws the replacement character" {
