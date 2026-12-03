@@ -8,7 +8,9 @@
 const std = @import("std");
 const opentype = @import("opentype.zig");
 const arabic = @import("arabic.zig");
+const indic = @import("indic.zig");
 const bidi = @import("bidi.zig");
+const otl = @import("otl.zig");
 const Rasterizer = @import("raster.zig").Rasterizer;
 
 pub const Font = opentype.Font;
@@ -310,8 +312,20 @@ pub const Layout = struct {
     at: usize = 0,
     x: f32,
     prev: ?struct { font: *const Font, glyph: u16 } = null,
+    /// The last character laid out.
+    last: u21 = ' ',
+    /// A shaped syllable's glyphs still to give, and where its text ends.
+    queue: [max_syllable]Item = undefined,
+    queued: u8 = 0,
+    taken: u8 = 0,
+    syllable_end: usize = 0,
 
-    pub const Item = struct { font: *const Font, glyph: u16, x: f32 };
+    /// A glyph: its pen position, and how far it is moved down (marks
+    /// placed by the font).
+    pub const Item = struct { font: *const Font, glyph: u16, x: f32, y: f32 = 0 };
+
+    /// The most characters, and glyphs, in a shaped syllable.
+    const max_syllable = 32;
 
     pub fn init(style: Style, text: []const u8, x: f32) Layout {
         return .{ .style = style, .text = text, .x = x };
@@ -333,11 +347,25 @@ pub const Layout = struct {
     }
 
     pub fn next(l: *Layout) ?Item {
+        if (l.taken < l.queued) {
+            const item = l.queue[l.taken];
+            l.taken += 1;
+            if (l.taken == l.queued) l.at = l.syllable_end;
+            return item;
+        }
         while (decodeAt(l.text, l.at)) |d_in| {
             var d = d_in;
             const start = l.at;
             l.at = d.next_at;
             if (d.cp == 0xfe0e or d.cp == 0xfe0f or d.cp == 0x200d) continue;
+            const before = l.last;
+            l.last = d.cp;
+            // Indic syllables, shaped together.
+            if (indic.scriptOf(d.cp)) |script| if (l.shapeSyllable(script, start, before)) {
+                l.taken = 1;
+                if (l.queued == 1) l.at = l.syllable_end else l.at = start;
+                return l.queue[0];
+            };
             // Arabic letters joined to their neighbours.
             if (arabic.joins(d.cp)) {
                 const s = arabic.shape(l.text, start, d.next_at);
@@ -430,6 +458,51 @@ pub const Layout = struct {
         }
         return null;
     }
+
+    /// Shapes the syllable of `script` at `start` (`before` the character
+    /// before it) into the queue, if a font has its letters.
+    fn shapeSyllable(l: *Layout, script: indic.Script, start: usize, before: u21) bool {
+        var cps: [max_syllable]u21 = undefined;
+        var clusters: [max_syllable]u32 = undefined;
+        var ends: [max_syllable]usize = undefined;
+        var n: usize = 0;
+        var at = start;
+        while (n < max_syllable) {
+            const d = decodeAt(l.text, at) orelse break;
+            if (indic.scriptOf(d.cp) != script and !indic.joinsScript(d.cp)) break;
+            cps[n] = d.cp;
+            clusters[n] = @intCast(at);
+            ends[n] = d.next_at;
+            at = d.next_at;
+            n += 1;
+        }
+        const end = indic.syllableEnd(script, cps[0..n], 0);
+        var f: ?*const Font = l.style.font;
+        while (f) |font| : (f = font.fallback) if (font.glyphIndex(cps[0]) != opentype.missing_glyph) break;
+        const font = f orelse return false;
+
+        var buf: otl.Buffer = .{};
+        const word_start = indic.scriptOf(before) != script and !indic.joinsScript(before);
+        indic.shape(font, script, cps[0..end], clusters[0..end], word_start, &buf);
+        if (buf.len == 0) return false;
+        const scale = l.style.size / @as(f32, @floatFromInt(font.units_per_em));
+        l.queued = 0;
+        for (buf.slice()) |g| {
+            if (l.queued == max_syllable) break;
+            l.queue[l.queued] = .{
+                .font = font,
+                .glyph = g.id,
+                .x = l.x + @as(f32, @floatFromInt(g.x_offset)) * scale,
+                .y = -@as(f32, @floatFromInt(g.y_offset)) * scale,
+            };
+            l.queued += 1;
+            l.x += @as(f32, @floatFromInt(g.x_advance)) * scale;
+        }
+        l.syllable_end = ends[end - 1];
+        l.last = cps[end - 1];
+        l.prev = null;
+        return true;
+    }
 };
 
 /// The width of `text` in pixels.
@@ -448,6 +521,7 @@ pub fn draw(canvas: Canvas, cache: *GlyphCache, style: Style, x: f32, baseline: 
         const quarter: i32 = @intFromFloat(@round(item.x * 4));
         const subpixel: u2 = @intCast(@mod(quarter, 4));
         const pen_x = @divFloor(quarter, 4);
+        const pen_y: i32 = base + @as(i32, @intFromFloat(@round(item.y)));
         if (item.font.colorLayers(item.glyph)) |layers_init| {
             const style_alpha = style.color >> 24;
             var layers = layers_init;
@@ -458,13 +532,13 @@ pub fn draw(canvas: Canvas, cache: *GlyphCache, style: Style, x: f32, baseline: 
                     (c & 0x00ffffff) | (div255((c >> 24) * style_alpha) << 24)
                 else
                     style.color;
-                canvas.blendMask(pen_x + b.left, base + b.top, b.mask, b.width, b.height, color);
+                canvas.blendMask(pen_x + b.left, pen_y + b.top, b.mask, b.width, b.height, color);
             }
             continue;
         }
         const b = try cache.get(item.font, item.glyph, style.size, subpixel);
         if (b.width == 0) continue;
-        canvas.blendMask(pen_x + b.left, base + b.top, b.mask, b.width, b.height, style.color);
+        canvas.blendMask(pen_x + b.left, pen_y + b.top, b.mask, b.width, b.height, style.color);
     }
     return l.x;
 }

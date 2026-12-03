@@ -19,7 +19,7 @@ pub const Error = error{ Malformed, Unsupported };
 /// Glyph ID 0 is the "missing character" glyph in every font.
 pub const missing_glyph: u16 = 0;
 
-fn read(comptime T: type, data: []const u8, offset: usize) Error!T {
+pub fn read(comptime T: type, data: []const u8, offset: usize) Error!T {
     const n = @sizeOf(T);
     if (offset + n > data.len) return error.Malformed;
     return std.mem.readInt(T, data[offset..][0..n], .big);
@@ -30,7 +30,7 @@ fn sub(data: []const u8, offset: usize, len: usize) Error![]const u8 {
     return data[offset..][0..len];
 }
 
-fn tag(s: *const [4]u8) u32 {
+pub fn tag(s: *const [4]u8) u32 {
     return std.mem.readInt(u32, s, .big);
 }
 
@@ -119,6 +119,8 @@ pub const Font = struct {
     colr: []const u8 = &.{},
     cpal: []const u8 = &.{},
     gsub: []const u8 = &.{},
+    /// Glyph classes (base, mark...) for GSUB and GPOS (see otl.zig).
+    gdef: []const u8 = &.{},
     ccmp_lookups: [max_kern_lookups]u16 = undefined,
     num_ccmp_lookups: usize = 0,
     /// Optional fallback font (e.g. the system emoji font) consulted when a
@@ -167,6 +169,7 @@ pub const Font = struct {
             colr: ?[]const u8 = null,
             cpal: ?[]const u8 = null,
             gsub: ?[]const u8 = null,
+            gdef: ?[]const u8 = null,
         } = .{};
         for (0..num_tables) |i| {
             const rec = 12 + i * 16;
@@ -183,6 +186,7 @@ pub const Font = struct {
             if (t == tag("COLR")) tables.colr = table;
             if (t == tag("CPAL")) tables.cpal = table;
             if (t == tag("GSUB")) tables.gsub = table;
+            if (t == tag("GDEF")) tables.gdef = table;
         }
         const head = tables.head orelse return error.Malformed;
         const hhea = tables.hhea orelse return error.Malformed;
@@ -204,6 +208,9 @@ pub const Font = struct {
             .cmap_format = undefined,
             .colr = tables.colr orelse &.{},
             .cpal = tables.cpal orelse &.{},
+            .gdef = tables.gdef orelse &.{},
+            .gsub = tables.gsub orelse &.{},
+            .gpos = tables.gpos orelse &.{},
         };
         if (f.units_per_em == 0 or f.num_hmetrics == 0) return error.Malformed;
         try f.chooseCmap(cmap);
@@ -726,7 +733,7 @@ fn emitContour(pts: []const [2]f32, flags: []const u8, on_curve: u8, t: Transfor
 // --- GPOS pair adjustment -----------------------------------------------------
 
 /// Index of `glyph` in a coverage table, if covered.
-fn coverageIndex(g: []const u8, table: usize, glyph: u16) Error!?usize {
+pub fn coverageIndex(g: []const u8, table: usize, glyph: u16) Error!?usize {
     const format = try read(u16, g, table);
     const count = try read(u16, g, table + 2);
     var lo: usize = 0;
@@ -756,7 +763,7 @@ fn coverageIndex(g: []const u8, table: usize, glyph: u16) Error!?usize {
 }
 
 /// The class of `glyph` in a class definition table (0 if not listed).
-fn classOf(g: []const u8, table: usize, glyph: u16) Error!u16 {
+pub fn classOf(g: []const u8, table: usize, glyph: u16) Error!u16 {
     const format = try read(u16, g, table);
     if (format == 1) {
         const start = try read(u16, g, table + 2);

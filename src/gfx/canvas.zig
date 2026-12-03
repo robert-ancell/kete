@@ -785,6 +785,7 @@ pub const Canvas = struct {
         while (true) : (i += 1) {
             const item = if (run) |r| (if (i < r.glyphs.len) r.glyphs[i] else break) else l.next() orelse break;
             const quarter: i32 = @intFromFloat(@round(std.math.clamp(item.x * s + start, -1e6, 1e6) * 4));
+            const across = base + @round(item.y * s);
             if (item.font.colorLayers(item.glyph)) |layers_init| {
                 var layers = layers_init;
                 while (layers.next()) |layer| {
@@ -792,11 +793,11 @@ pub const Canvas = struct {
                         const p = Color.argb(hex);
                         break :blk p.withAlpha(p.a * color.a);
                     } else color;
-                    if (!c.emitGlyph(b, atlas, item.font, layer.glyph, phys_size, quarter, base, turn, lc)) return end;
+                    if (!c.emitGlyph(b, atlas, item.font, layer.glyph, phys_size, quarter, across, turn, lc)) return end;
                 }
                 continue;
             }
-            if (!c.emitGlyph(b, atlas, item.font, item.glyph, phys_size, quarter, base, turn, color)) return end;
+            if (!c.emitGlyph(b, atlas, item.font, item.glyph, phys_size, quarter, across, turn, color)) return end;
         }
         return end;
     }
