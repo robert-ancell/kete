@@ -250,14 +250,14 @@ const F = struct {
 /// The basic features, in order, and the glyphs each is on.
 const basic = [_]struct { []const u8, u32 }{
     .{ "locl", F.global }, .{ "ccmp", F.global }, .{ "nukt", F.global }, .{ "akhn", F.global }, .{ "rphf", F.rphf }, .{ "rkrf", F.global },
-    .{ "pref", F.pref },   .{ "blwf", F.blwf },   .{ "abvf", F.abvf }, .{ "half", F.half },
-    .{ "pstf", F.pstf },   .{ "vatu", F.global }, .{ "cjct", F.global },
+    .{ "pref", F.pref },   .{ "blwf", F.blwf },   .{ "abvf", F.abvf },   .{ "half", F.half },   .{ "pstf", F.pstf }, .{ "vatu", F.global },
+    .{ "cjct", F.global },
 };
 
 /// The presentation features, applied together after the reordering
 /// (init: a pre-base vowel sign starting a word).
 const presentation = [_]struct { []const u8, u32 }{
-    .{ "init", F.init }, .{ "pres", F.global }, .{ "abvs", F.global }, .{ "blws", F.global }, .{ "psts", F.global },
+    .{ "init", F.init },   .{ "pres", F.global }, .{ "abvs", F.global }, .{ "blws", F.global }, .{ "psts", F.global },
     .{ "haln", F.global }, .{ "calt", F.global }, .{ "clig", F.global }, .{ "rclt", F.global },
 };
 
@@ -280,17 +280,17 @@ pub fn shape(font: *const Font, s: Script, cps: []const u21, clusters: []const u
         for (parts) |p| out.append(.{
             .id = font.glyphIndex(p),
             .cluster = cl,
-            .cat = @intFromEnum(category(s, p)),
+            .cat = @backingInt(category(s, p)),
             .pos = matraPos(s, p, side(s, p)),
             .mask = F.global,
             .ignorable = p == 0x200c or p == 0x200d,
         });
     }
     // A sign alone shows on a dotted circle.
-    const first: Cat = if (out.len > 0) @enumFromInt(out.glyphs[0].cat) else .other;
+    const first: Cat = if (out.len > 0) @fromBackingInt(@intCast(out.glyphs[0].cat)) else .other;
     if (first == .matra or first == .modifier or first == .halant or first == .nukta) {
         const circle = font.glyphIndex(0x25cc);
-        if (circle != opentype.missing_glyph) _ = insertAt(out, 0, .{ .id = circle, .cluster = out.glyphs[0].cluster, .cat = @intFromEnum(Cat.placeholder), .mask = F.global });
+        if (circle != opentype.missing_glyph) _ = insertAt(out, 0, .{ .id = circle, .cluster = out.glyphs[0].cluster, .cat = @backingInt(Cat.placeholder), .mask = F.global });
     }
     gsub.classify(out);
 
@@ -332,7 +332,7 @@ fn insertAt(b: *otl.Buffer, at: usize, g: otl.Glyph) bool {
 }
 
 fn catOf(g: otl.Glyph) Cat {
-    return @enumFromInt(g.cat);
+    return @fromBackingInt(@intCast(g.cat));
 }
 
 fn isConsonantLike(g: otl.Glyph) bool {
