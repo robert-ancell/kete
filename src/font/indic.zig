@@ -1,4 +1,5 @@
-//! Shaping Indic scripts (Devanagari, Bengali, Tamil and Telugu) a
+//! Shaping Indic scripts (Devanagari, Bengali, Gurmukhi, Gujarati, Tamil
+//! and Telugu) a
 //! syllable at a time, as OpenType's Indic shaping model has it (and as
 //! HarfBuzz does): the syllable's characters, two-part vowel signs split;
 //! its base consonant found; reph (a ra before the base, written above
@@ -21,6 +22,8 @@ pub const otl_mod = otl;
 pub const Script = enum {
     devanagari,
     bengali,
+    gurmukhi,
+    gujarati,
     tamil,
     telugu,
 
@@ -29,6 +32,8 @@ pub const Script = enum {
         return switch (s) {
             .devanagari => 0x900,
             .bengali => 0x980,
+            .gurmukhi => 0xa00,
+            .gujarati => 0xa80,
             .tamil => 0xb80,
             .telugu => 0xc00,
         };
@@ -39,6 +44,8 @@ pub const Script = enum {
         return switch (s) {
             .devanagari => .{ tag("dev2"), tag("deva") },
             .bengali => .{ tag("bng2"), tag("beng") },
+            .gurmukhi => .{ tag("gur2"), tag("guru") },
+            .gujarati => .{ tag("gjr2"), tag("gujr") },
             .tamil => .{ tag("tml2"), tag("taml") },
             .telugu => .{ tag("tel2"), tag("telu") },
         };
@@ -48,7 +55,7 @@ pub const Script = enum {
     /// with a ZWJ after its virama (explicit), or never.
     fn rephMode(s: Script) enum { implicit, explicit, none } {
         return switch (s) {
-            .devanagari, .bengali => .implicit,
+            .devanagari, .bengali, .gurmukhi, .gujarati => .implicit,
             .telugu => .explicit,
             .tamil => .none,
         };
@@ -60,6 +67,8 @@ pub fn scriptOf(c: u21) ?Script {
     return switch (c) {
         0x900...0x97f => .devanagari,
         0x980...0x9ff => .bengali,
+        0xa00...0xa7f => .gurmukhi,
+        0xa80...0xaff => .gujarati,
         0xb80...0xbff => .tamil,
         0xc00...0xc7f => .telugu,
         else => null,
@@ -95,9 +104,17 @@ fn category(s: Script, c: u21) Cat {
         0x51...0x54 => .modifier,
         0x58...0x5f => .consonant,
         0x60, 0x61 => .vowel,
-        0x71 => if (s == .bengali) .consonant else .other,
-        0x72...0x77 => if (s == .devanagari) .vowel else .other,
-        0x78...0x7f => if (s == .devanagari) .consonant else .other,
+        // Gurmukhi's tippi and addak (a nasal, and the next consonant
+        // doubled)
+        0x70 => if (s == .gurmukhi) .modifier else .other,
+        0x71 => if (s == .bengali) .consonant else if (s == .gurmukhi) .modifier else .other,
+        // Gurmukhi's vowel bearers, iri and ura
+        0x72, 0x73 => if (s == .devanagari or s == .gurmukhi) .vowel else .other,
+        0x74...0x77 => if (s == .devanagari) .vowel else .other,
+        // Gujarati's zha, and its signs after it
+        0x79 => if (s == .gujarati) .consonant else if (s == .devanagari) .consonant else .other,
+        0x7a...0x7f => if (s == .devanagari) .consonant else if (s == .gujarati) .modifier else .other,
+        0x78 => if (s == .devanagari) .consonant else .other,
         else => .other,
     };
 }
@@ -115,6 +132,18 @@ fn side(s: Script, c: u21) Side {
         .bengali => switch (u) {
             0x3f, 0x47, 0x48 => .left,
             0x41...0x44, 0x62, 0x63 => .below,
+            else => .right,
+        },
+        .gurmukhi => switch (u) {
+            0x3f => .left,
+            0x41, 0x42 => .below,
+            0x47, 0x48, 0x4b, 0x4c => .above,
+            else => .right,
+        },
+        .gujarati => switch (u) {
+            0x3f => .left,
+            0x41...0x44, 0x62, 0x63 => .below,
+            0x45, 0x47, 0x48 => .above,
             else => .right,
         },
         .tamil => switch (u) {
@@ -221,6 +250,8 @@ fn matraPos(s: Script, c: u21, sd: Side) u8 {
     return switch (s) {
         .devanagari => Pos.after_sub,
         .bengali => if (sd == .right) Pos.after_post else Pos.after_sub,
+        .gurmukhi => Pos.after_post,
+        .gujarati => if (sd == .above) Pos.after_sub else Pos.after_post,
         .tamil => if (sd == .above) Pos.after_sub else Pos.after_post,
         .telugu => if (sd == .right and c - s.block() > 0x42) Pos.after_sub else Pos.before_sub,
     };
@@ -231,6 +262,8 @@ fn rephPos(s: Script) u8 {
     return switch (s) {
         .devanagari => Pos.before_post,
         .bengali => Pos.after_sub,
+        .gurmukhi => Pos.before_sub,
+        .gujarati => Pos.before_post,
         .tamil, .telugu => Pos.after_post,
     };
 }
@@ -568,6 +601,10 @@ test "syllables" {
     try syllables(.devanagari, "क्षत्रिय", &.{ "क्ष", "त्रि", "य" });
     try syllables(.devanagari, "अंग्रेज़ी", &.{ "अं", "ग्रे", "ज़ी" });
     try syllables(.bengali, "বাংলা", &.{ "বাং", "লা" });
+    try syllables(.gurmukhi, "ਪੰਜਾਬੀ", &.{ "ਪੰ", "ਜਾ", "ਬੀ" });
+    try syllables(.gurmukhi, "ਅੰਮ੍ਰਿਤਸਰ", &.{ "ਅੰ", "ਮ੍ਰਿ", "ਤ", "ਸ", "ਰ" });
+    try syllables(.gujarati, "ગુજરાતી", &.{ "ગુ", "જ", "રા", "તી" });
+    try syllables(.gujarati, "કૃષ્ણ", &.{ "કૃ", "ષ્ણ" });
     try syllables(.tamil, "தமிழ்", &.{ "த", "மி", "ழ்" });
     try syllables(.telugu, "తెలుగు", &.{ "తె", "లు", "గు" });
     // A virama with a non-joiner ends the syllable.
