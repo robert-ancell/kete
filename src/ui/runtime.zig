@@ -218,11 +218,12 @@ pub const SharedResources = struct {
         return s;
     }
 
+    /// The most fallback fonts there can be (`Fonts.fallback_paths`).
+    pub const max_fallbacks = 16;
+
     /// What the app's windows share, using the bundled default Fira Sans and
     /// Twemoji Mozilla fallback fonts (or, if kete was built without them,
     /// the same fonts found on the system: see `Fonts`).
-    pub const max_fallbacks = 12;
-
     pub fn createDefault(gpa: std.mem.Allocator, io: std.Io) !*SharedResources {
         return createWithFonts(gpa, io, .empty, .{});
     }
