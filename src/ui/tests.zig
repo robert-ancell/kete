@@ -4662,6 +4662,117 @@ fn scrollsByMoving(scale: u32) !void {
     try testing.expect(moved >= 8);
 }
 
+/// A window of three buffers drawn on the GPU (here, a renderer that draws
+/// them on the CPU: `CopyingRenderer`), each knowing the one drawn before.
+const ThreeDmabufWin = struct {
+    soft: ThreeBufferWin = .{},
+    pub fn size(win: *const ThreeDmabufWin) [2]u32 {
+        return win.soft.size();
+    }
+    pub fn beginDmabufFrame(win: *ThreeDmabufWin) ?gfx.DmabufTarget {
+        const b = &win.soft;
+        b.back = b.next;
+        // The last frame's, if another buffer.
+        var previous: ?u64 = null;
+        for (b.drawn, 0..) |d, i| if (d != 0 and d == b.frames and i != b.back) {
+            previous = i;
+        };
+        return .{
+            .id = b.back,
+            .fd = -1,
+            .fourcc = 0,
+            .modifier = 0,
+            .offset = 0,
+            .stride = ThreeBufferWin.w * 4,
+            .width = ThreeBufferWin.w,
+            .height = ThreeBufferWin.h,
+            .origin = .{ 0, 0 },
+            .content = .{ ThreeBufferWin.w, ThreeBufferWin.h },
+            .cpu = undefined,
+            .previous = previous,
+        };
+    }
+    pub fn bufferAge(win: *const ThreeDmabufWin) u32 {
+        return win.soft.bufferAge();
+    }
+    pub fn showDamaged(win: *ThreeDmabufWin, d: ?[]const gfx.Viewport) !void {
+        return win.soft.showDamaged(d);
+    }
+};
+
+/// Draws a `ThreeDmabufWin`'s frames on the CPU, as a GPU renderer that
+/// copies from the last frame would.
+const CopyingRenderer = struct {
+    inner: gfx.Renderer,
+    win: *ThreeDmabufWin,
+    copies: usize = 0,
+
+    fn image(r: *CopyingRenderer, id: u64) gfx.software.Image {
+        return .{ .pixels = &r.win.soft.pixels[@intCast(id)], .width = ThreeBufferWin.w, .height = ThreeBufferWin.h };
+    }
+    pub fn prepare(r: *CopyingRenderer, canvases: []const *const gfx.Canvas) !void {
+        return r.inner.prepare(canvases);
+    }
+    pub fn record(r: *CopyingRenderer, c: *const gfx.Canvas, target: *gfx.software.Image, damage: ?[]const gfx.Viewport) !void {
+        return r.inner.record(c, target, damage);
+    }
+    pub fn renderDmabuf(r: *CopyingRenderer, canvases: []const *const gfx.Canvas, segments: []const gfx.Segment, target: *const gfx.DmabufTarget, clear: u32, clear_rects: []const gfx.Viewport, damage: []const gfx.Viewport) !void {
+        var img = r.image(target.id);
+        img.clearViewports(clear, clear_rects);
+        try r.inner.renderSegments(canvases, segments, &img, damage);
+    }
+    pub fn copyDmabuf(r: *CopyingRenderer, target: *const gfx.DmabufTarget, area: gfx.Viewport, dx: i32, dy: i32) !void {
+        const from = r.image(target.previous.?);
+        const to = r.image(target.id);
+        // What would come from outside the area: anything.
+        for (0..area.height) |j| for (0..area.width) |i| {
+            to.pixels[(@as(usize, @intCast(area.y)) + j) * ThreeBufferWin.w + @as(usize, @intCast(area.x)) + i] = 0xffff00ff;
+        };
+        var y = area.y;
+        while (y < area.y + @as(i32, @intCast(area.height))) : (y += 1) {
+            var x = area.x;
+            while (x < area.x + @as(i32, @intCast(area.width))) : (x += 1) {
+                const sx = x - dx;
+                const sy = y - dy;
+                if (sx < area.x or sy < area.y or sx >= area.x + @as(i32, @intCast(area.width)) or sy >= area.y + @as(i32, @intCast(area.height))) continue;
+                to.pixels[@as(usize, @intCast(y)) * ThreeBufferWin.w + @as(usize, @intCast(x))] = from.pixels[@as(usize, @intCast(sy)) * ThreeBufferWin.w + @as(usize, @intCast(sx))];
+            }
+        }
+        r.copies += 1;
+    }
+};
+
+test "a scroll view with a background scrolls on the GPU by copying the last frame's pixels, and every buffer shows the frame" {
+    for ([_]u32{ 1, 2 }) |scale| {
+        const fira = try font.Font.init(fira_data);
+        const u = try ui.WindowUi.create(testing.allocator, testing.io, &fira);
+        defer u.destroy();
+        var win: ThreeDmabufWin = .{};
+        var r: CopyingRenderer = .{ .inner = u.shared.software_renderer.renderer(), .win = &win };
+        u.attachRenderer(.of(&r), false);
+        u.attachWindow(&win, null);
+        u.scale = scale;
+        var root: ScrolledButtons = .{};
+        var want: [ThreeBufferWin.w * ThreeBufferWin.h]u32 = undefined;
+        const scrolls = [_]f32{ 0, 5, 3, 0, -2, 7, 11, 0, -20, 4, 1, 0, 30, -3, 2, 6, 0, -9, 100, -100 };
+        const order = [_]usize{ 0, 1, 2, 0, 1, 2, 2, 1, 0, 0, 2, 1, 1, 2, 0, 1, 0, 2, 1, 0 };
+        for (scrolls, order, 0..) |dy, buf, f| {
+            root.frame = @intCast(f);
+            const at: ui.Point = .{ 100 / @as(f32, @floatFromInt(scale)), 120 / @as(f32, @floatFromInt(scale)) };
+            if (f == 1) u.pointerMotion(at);
+            if (dy != 0) u.pointerScroll(at, 0, dy);
+            win.soft.next = buf;
+            u.frame(ThreeBufferWin.w / scale, ThreeBufferWin.h / scale, f, root);
+            _ = try u.present(&win, 0xff000000);
+            @memset(&want, 0xff000000);
+            var want_img: gfx.software.Image = .{ .pixels = &want, .width = ThreeBufferWin.w, .height = ThreeBufferWin.h };
+            try u.render(&want_img, null);
+            try testing.expectEqualSlices(u32, &want, &win.soft.pixels[win.soft.back]);
+        }
+        try testing.expect(r.copies >= 8);
+    }
+}
+
 test "a scroll view with a background that scrolls damages only what scrolled into view, and what changed" {
     const fira = try font.Font.init(fira_data);
     const u = try ui.WindowUi.create(testing.allocator, testing.io, &fira);

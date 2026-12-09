@@ -133,6 +133,10 @@ pub const DmabufTarget = struct {
     /// The window's frame to draw around the content, if it has one (a
     /// floating window whose decorations the toolkit draws).
     frame: ?WindowFrame = null,
+    /// The buffer the window's last frame was drawn into (its `id`), if it
+    /// is another, of the same size and format, that the renderer can copy
+    /// from (`Renderer.copyDmabuf`).
+    previous: ?u64 = null,
 
     /// Maps the frame for the CPU (`begin`: the frame's pixels, as for the
     /// CPU path) until `end`.
@@ -367,6 +371,9 @@ pub const Renderer = struct {
         /// Renders a frame straight into a dmabuf, if the backend can (see
         /// `renderDmabuf`).
         render_dmabuf: ?*const fn (ptr: *anyopaque, canvases: []const *const Canvas, segments: []const Segment, target: *const DmabufTarget, clear: u32, clear_rects: []const Viewport, damage: []const Viewport) anyerror!void = null,
+        /// Copies pixels from the window's last frame into a dmabuf, if the
+        /// backend can (see `copyDmabuf`).
+        copy_dmabuf: ?*const fn (ptr: *anyopaque, target: *const DmabufTarget, area: Viewport, dx: i32, dy: i32) anyerror!void = null,
         /// Renders a frame into a window's Metal layer, if the backend can
         /// (see `renderMetal`).
         render_metal: ?*const fn (ptr: *anyopaque, canvases: []const *const Canvas, segments: []const Segment, target: *const MetalTarget, clear: u32, clear_rects: []const Viewport, damage: []const Viewport) anyerror!void = null,
@@ -399,6 +406,7 @@ pub const Renderer = struct {
                     .record = recordFn,
                     .deinit = if (@hasDecl(T, "deinit")) deinitFn else null,
                     .render_dmabuf = if (@hasDecl(T, "renderDmabuf")) renderDmabufFn else null,
+                    .copy_dmabuf = if (@hasDecl(T, "copyDmabuf")) copyDmabufFn else null,
                     .render_metal = if (@hasDecl(T, "renderMetal")) renderMetalFn else null,
                     .render_d3d11 = if (@hasDecl(T, "renderD3D11")) renderD3D11Fn else null,
                     .d3d11_device = if (@hasDecl(T, "d3d11Device")) d3d11DeviceFn else null,
@@ -418,6 +426,10 @@ pub const Renderer = struct {
                 fn renderDmabufFn(ptr: *anyopaque, canvases: []const *const Canvas, segments: []const Segment, target: *const DmabufTarget, clear: u32, clear_rects: []const Viewport, damage: []const Viewport) anyerror!void {
                     const self: *T = @ptrCast(@alignCast(ptr));
                     return self.renderDmabuf(canvases, segments, target, clear, clear_rects, damage);
+                }
+                fn copyDmabufFn(ptr: *anyopaque, target: *const DmabufTarget, area: Viewport, dx: i32, dy: i32) anyerror!void {
+                    const self: *T = @ptrCast(@alignCast(ptr));
+                    return self.copyDmabuf(target, area, dx, dy);
                 }
                 fn prepareFn(ptr: *anyopaque, canvases: []const *const Canvas) anyerror!void {
                     const self: *T = @ptrCast(@alignCast(ptr));
@@ -509,6 +521,23 @@ pub const Renderer = struct {
     pub fn renderDmabuf(r: Renderer, canvases: []const *const Canvas, segments: []const Segment, target: *const DmabufTarget, clear: u32, clear_rects: []const Viewport, damage: []const Viewport) !void {
         const f = r.vtable.render_dmabuf orelse return error.Unsupported;
         return f(r.ptr, canvases, segments, target, clear, clear_rects, damage);
+    }
+
+    /// Whether the backend can copy pixels from a window's last frame into
+    /// a dmabuf (`copyDmabuf`).
+    pub fn hasDmabufCopy(r: Renderer) bool {
+        return r.vtable.copy_dmabuf != null;
+    }
+
+    /// Fills `area` of `target` (relative to `target.content`) with the
+    /// pixels of the window's last frame (in `target.previous`) moved by
+    /// `dx`, `dy` (a scroll view's, as it scrolls); what would move in from
+    /// outside `area` may be anything (the frame draws it). The rest of
+    /// `target` keeps what it has. Done before `renderDmabuf` draws the
+    /// frame into it. After an error, the frame is drawn whole.
+    pub fn copyDmabuf(r: Renderer, target: *const DmabufTarget, area: Viewport, dx: i32, dy: i32) !void {
+        const f = r.vtable.copy_dmabuf orelse return error.Unsupported;
+        return f(r.ptr, target, area, dx, dy);
     }
 
     /// Whether the backend may render into a window's Metal layer.

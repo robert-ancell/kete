@@ -26,7 +26,15 @@ pub const Presenter = struct {
         // they can, or else into the buffer on the CPU.
         if (p.directRenderer()) |dr| direct: {
             if (dr.hasDmabuf()) if (win.beginDmabufFrame()) |f| {
-                const vps = frame.repaint(f.age);
+                var vps = frame.repaint(f.age);
+                // What scrolled is copied from the last frame, moved, and
+                // only what came into view (and what changed) drawn.
+                var scrolled: [gfx.frame.Damage.max_rects]Viewport = undefined;
+                if (f.target.previous != null and dr.hasDmabufCopy()) if (frame.copy(1)) |c| {
+                    if (dr.copyDmabuf(&f.target, c.area, c.dx, c.dy)) {
+                        vps = afterCopy(&scrolled, vps, c, f.corners, f.target.content[0], f.target.content[1]);
+                    } else |_| vps = frame.repaint(0);
+                };
                 dr.renderDmabuf(frame.canvases, frame.segments, &f.target, frame.clear, gfx.renderer.uncovered(&uncovered_buf, vps, frame.segments), vps) catch {
                     p.no_direct = true;
                     break :direct;
@@ -89,6 +97,69 @@ pub const Presenter = struct {
             len += 2;
         }
         return out[0..len];
+    }
+
+    /// What to draw into a buffer drawn `repaint` ago (what it needs) once
+    /// `c.area` is copied into it from the frame before, moved (as
+    /// `c.repaint` says, from there; with the window's corners as
+    /// `withCorners`), in `out`: no more rectangles than a frame's damage
+    /// (some joined, if need be).
+    fn afterCopy(out: *[gfx.frame.Damage.max_rects]Viewport, repaint: []const Viewport, c: *const gfx.Frame.Copy, corners: u32, width: u32, height: u32) []const Viewport {
+        var all: [gfx.frame.Damage.max_rects * 5 + 8]Viewport = undefined;
+        // Inside the area, what changed since the frame before.
+        var len = withCorners(&all, c, corners, width, height).len;
+        // Outside it, what changed since the buffer was drawn.
+        for (repaint) |v| {
+            for (minus(v, c.area)) |piece| if (piece) |r| {
+                all[len] = r;
+                len += 1;
+            };
+        }
+        // Joined, the pair that adds the least, until few enough.
+        while (len > out.len) {
+            var best: [2]usize = .{ 0, 1 };
+            var best_cost: i64 = std.math.maxInt(i64);
+            for (all[0..len], 0..) |a, i| for (all[i + 1 .. len], i + 1..) |b, j| {
+                const u = unite(a, b);
+                const cost = areaOf(u) - areaOf(a) - areaOf(b);
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best = .{ i, j };
+                }
+            };
+            all[best[0]] = unite(all[best[0]], all[best[1]]);
+            all[best[1]] = all[len - 1];
+            len -= 1;
+        }
+        @memcpy(out[0..len], all[0..len]);
+        return out[0..len];
+    }
+
+    /// `a` less `b`: up to four rectangles (above, below, left and right).
+    fn minus(a: Viewport, b: Viewport) [4]?Viewport {
+        const in = intersection(a, b) orelse return .{ a, null, null, null };
+        const ax1 = a.x + @as(i32, @intCast(a.width));
+        const ay1 = a.y + @as(i32, @intCast(a.height));
+        const ix1 = in.x + @as(i32, @intCast(in.width));
+        const iy1 = in.y + @as(i32, @intCast(in.height));
+        return .{
+            if (in.y > a.y) .{ .x = a.x, .y = a.y, .width = a.width, .height = @intCast(in.y - a.y) } else null,
+            if (ay1 > iy1) .{ .x = a.x, .y = iy1, .width = a.width, .height = @intCast(ay1 - iy1) } else null,
+            if (in.x > a.x) .{ .x = a.x, .y = in.y, .width = @intCast(in.x - a.x), .height = in.height } else null,
+            if (ax1 > ix1) .{ .x = ix1, .y = in.y, .width = @intCast(ax1 - ix1), .height = in.height } else null,
+        };
+    }
+
+    fn unite(a: Viewport, b: Viewport) Viewport {
+        const x0 = @min(a.x, b.x);
+        const y0 = @min(a.y, b.y);
+        const x1 = @max(a.x + @as(i32, @intCast(a.width)), b.x + @as(i32, @intCast(b.width)));
+        const y1 = @max(a.y + @as(i32, @intCast(a.height)), b.y + @as(i32, @intCast(b.height)));
+        return .{ .x = x0, .y = y0, .width = @intCast(x1 - x0), .height = @intCast(y1 - y0) };
+    }
+
+    fn areaOf(v: Viewport) i64 {
+        return @as(i64, v.width) * @as(i64, v.height);
     }
 
     fn intersection(a: Viewport, b: Viewport) ?Viewport {
