@@ -3,7 +3,8 @@
 //! glyphs each feature is on (their masks). Substitutions: single,
 //! multiple, alternate, ligature, contextual and chained contextual (all
 //! three formats), through extensions. Positioning: single and pair
-//! adjustment, mark to base, ligature and mark, and contextual. Glyph
+//! adjustment, cursive (left to right), mark to base, ligature and mark,
+//! and contextual. Glyph
 //! classes (marks, ligatures) and mark filtering come from GDEF.
 
 const std = @import("std");
@@ -595,6 +596,31 @@ pub const Table = struct {
                 adjust(g, try t.value(rec, vf1));
                 adjust(second, try t.value(rec + size1, vf2));
                 return if (vf2 != 0) j + 1 else j;
+            },
+            3 => {
+                // Cursive: its entry joined to the exit of the glyph before
+                // it (left to right, as HarfBuzz: the one before ends
+                // there, and this one moves across to it).
+                const cov = st + @as(usize, try read(u16, t.data, st + 2));
+                const n = try read(u16, t.data, st + 4);
+                const ci = try coverageIndex(t.data, cov, g.id) orelse return null;
+                if (ci >= n) return null;
+                const entry_off = try read(u16, t.data, st + 6 + ci * 4);
+                if (entry_off == 0) return null;
+                const p = t.prevOf(buf, l, i) orelse return null;
+                const prev = &buf.glyphs[p];
+                const pi = try coverageIndex(t.data, cov, prev.id) orelse return null;
+                if (pi >= n) return null;
+                const exit_off = try read(u16, t.data, st + 6 + pi * 4 + 2);
+                if (exit_off == 0) return null;
+                const entry = try t.anchor(st + entry_off);
+                const exit = try t.anchor(st + exit_off);
+                prev.x_advance = exit[0] + prev.x_offset;
+                const d = entry[0] + g.x_offset;
+                g.x_advance -= d;
+                g.x_offset -= d;
+                g.y_offset = prev.y_offset + exit[1] - entry[1];
+                return i + 1;
             },
             4, 5, 6 => {
                 // A mark on the glyph before it: a base (4), a ligature
