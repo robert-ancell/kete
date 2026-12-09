@@ -320,8 +320,15 @@ pub fn wrapWith(gpa: std.mem.Allocator, runs: *font.RunCache, style: font.Style,
                 if (ink_at > 0) try lines.append(gpa, .{ .text = rest[0..ink_at], .width = ink_x });
                 start = para.len;
             }
-            // The spaces where it broke start no line.
-            while (start < para.len and para[start] == ' ') start += 1;
+            // The spaces where it broke start no line (nor a zero-width
+            // one).
+            while (start < para.len) {
+                if (para[start] == ' ') {
+                    start += 1;
+                } else if (std.mem.startsWith(u8, para[start..], "\u{200b}")) {
+                    start += 3;
+                } else break;
+            }
         }
     }
     return lines.items;
@@ -333,13 +340,14 @@ fn firstCodepoint(s: []const u8) u21 {
     return std.unicode.utf8Decode(s[0..len]) catch 0xfffd;
 }
 
-/// Whether a line may break between `a` and `b`: after spaces, and
-/// between Chinese, Japanese and Korean characters, but not before
+/// Whether a line may break between `a` and `b`: after spaces, at
+/// zero-width spaces (between Thai words), and between Chinese, Japanese
+/// and Korean characters, but not before
 /// closing punctuation and small kana ("。", "）", "ょ"), nor after opening
 /// punctuation ("「").
 fn breaksBetween(a: u21, b: u21) bool {
     if (b == ' ') return false;
-    if (a == ' ') return true;
+    if (a == ' ' or b == 0x200b) return true;
     if (std.mem.indexOfScalar(u21, no_line_start, b) != null) return false;
     if (std.mem.indexOfScalar(u21, no_line_end, a) != null) return false;
     return wide(a) or wide(b);
@@ -475,4 +483,10 @@ test "wrapping" {
     const mixed = try wrap(a, &runs, style, "USB デバイス", font.measure(style, "USB デ") + 1);
     try std.testing.expectEqualStrings("USB デ", mixed[0].text);
     try std.testing.expectEqualStrings("バイス", mixed[1].text);
+    // Thai breaks only between its words, where zero-width spaces are.
+    const th = try wrap(a, &runs, style, "ภาษา\u{200b}ไทย\u{200b}ง่าย", font.measure(style, "ภาษาไท") + 1);
+    try std.testing.expectEqual(@as(usize, 3), th.len);
+    try std.testing.expectEqualStrings("ภาษา", th[0].text);
+    try std.testing.expectEqualStrings("ไทย", th[1].text);
+    try std.testing.expectEqualStrings("ง่าย", th[2].text);
 }

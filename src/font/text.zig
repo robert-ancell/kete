@@ -9,6 +9,7 @@ const std = @import("std");
 const opentype = @import("opentype.zig");
 const arabic = @import("arabic.zig");
 const indic = @import("indic.zig");
+const thai = @import("thai.zig");
 const bidi = @import("bidi.zig");
 const otl = @import("otl.zig");
 const Rasterizer = @import("raster.zig").Rasterizer;
@@ -360,7 +361,9 @@ pub const Layout = struct {
             // Variation selectors and joiners shape the letters around
             // them (a non-joiner keeps Persian's letters apart) but show
             // nothing themselves.
-            if (d.cp == 0xfe0e or d.cp == 0xfe0f or d.cp == 0x200c or d.cp == 0x200d) continue;
+            // A zero-width space shows nothing either: it only says where a
+            // line may break (between Thai words, which have no spaces).
+            if (d.cp == 0xfe0e or d.cp == 0xfe0f or d.cp == 0x200b or d.cp == 0x200c or d.cp == 0x200d) continue;
             const before = l.last;
             l.last = d.cp;
             // Indic syllables, shaped together.
@@ -369,6 +372,12 @@ pub const Layout = struct {
                 if (l.queued == 1) l.at = l.syllable_end else l.at = start;
                 return l.queue[0];
             };
+            // Thai words, shaped together.
+            if (thai.isThai(d.cp) and l.shapeThai(start)) {
+                l.taken = 1;
+                if (l.queued == 1) l.at = l.syllable_end else l.at = start;
+                return l.queue[0];
+            }
             // Arabic letters joined to their neighbours.
             if (arabic.joins(d.cp)) {
                 const s = arabic.shape(l.text, start, d.next_at);
@@ -487,6 +496,44 @@ pub const Layout = struct {
         var buf: otl.Buffer = .{};
         const word_start = indic.scriptOf(before) != script and !indic.joinsScript(before);
         indic.shape(font, script, cps[0..end], clusters[0..end], word_start, &buf);
+        return l.queueShaped(font, &buf, ends[end - 1], cps[end - 1]);
+    }
+
+    /// Shapes the Thai word at `start` (up to a space, zero-width space or
+    /// other character, or as much of it as the queue holds, ending before
+    /// a letter) into the queue, if a font has its letters.
+    fn shapeThai(l: *Layout, start: usize) bool {
+        // Sara am becomes two glyphs: room for each to.
+        const most = max_syllable / 2;
+        var cps: [most]u21 = undefined;
+        var clusters: [most]u32 = undefined;
+        var ends: [most]usize = undefined;
+        var n: usize = 0;
+        var at = start;
+        while (decodeAt(l.text, at)) |d| {
+            if (!thai.isThai(d.cp)) break;
+            if (n == most) {
+                while (n > 1 and thai.isMark(cps[n - 1])) n -= 1;
+                if (n > 1) n -= 1;
+                break;
+            }
+            cps[n] = d.cp;
+            clusters[n] = @intCast(at);
+            ends[n] = d.next_at;
+            at = d.next_at;
+            n += 1;
+        }
+        var f: ?*const Font = l.style.font;
+        while (f) |font| : (f = font.fallback) if (font.glyphIndex(cps[0]) != opentype.missing_glyph) break;
+        const font = f orelse return false;
+        var buf: otl.Buffer = .{};
+        thai.shape(font, cps[0..n], clusters[0..n], &buf);
+        return l.queueShaped(font, &buf, ends[n - 1], cps[n - 1]);
+    }
+
+    /// Queues the glyphs shaped from the text up to `end` (`last` its last
+    /// character).
+    fn queueShaped(l: *Layout, font: *const Font, buf: *otl.Buffer, end: usize, last: u21) bool {
         if (buf.len == 0) return false;
         const scale = l.style.size / @as(f32, @floatFromInt(font.units_per_em));
         l.queued = 0;
@@ -501,8 +548,8 @@ pub const Layout = struct {
             l.queued += 1;
             l.x += @as(f32, @floatFromInt(g.x_advance)) * scale;
         }
-        l.syllable_end = ends[end - 1];
-        l.last = cps[end - 1];
+        l.syllable_end = end;
+        l.last = last;
         l.prev = null;
         return true;
     }
@@ -642,6 +689,7 @@ test "joiners take no space" {
     const style: Style = .{ .font = &f, .size = 16 };
     try testing.expectApproxEqAbs(measure(style, "ab"), measure(style, "a\u{200c}b"), 0.001);
     try testing.expectApproxEqAbs(measure(style, "ab"), measure(style, "a\u{200d}b"), 0.001);
+    try testing.expectApproxEqAbs(measure(style, "ab"), measure(style, "a\u{200b}b"), 0.001);
 }
 
 test "invalid UTF-8 draws the replacement character" {

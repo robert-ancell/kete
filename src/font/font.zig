@@ -67,5 +67,6 @@ test {
     _ = @import("arabic.zig");
     _ = @import("bidi.zig");
     _ = @import("indic.zig");
+    _ = @import("thai.zig");
     _ = @import("otl.zig");
 }
