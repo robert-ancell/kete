@@ -50,10 +50,33 @@ pub const Frame = struct {
     repaints: [max_ages + 1]Damage = @splat(.{}),
     ages: u8 = 0,
 
+    /// What a buffer last drawn `age` frames ago may have moved within it
+    /// (what was drawn in a scroll view that scrolled) instead, to draw
+    /// less: `copies[age]`, if it may.
+    copies: [max_ages + 1]?Copy = @splat(null),
+
+    /// Pixels a buffer may move, for what scrolled, before drawing less.
+    pub const Copy = struct {
+        /// The area what moves is in (a scroll view's), moved within it.
+        area: Viewport,
+        dx: i32,
+        dy: i32,
+        /// What must be drawn then (what moved into view, and what changed).
+        repaint: Damage = .{},
+    };
+
     /// What must be drawn into a buffer last drawn `age` frames ago (1: the
     /// frame before; 0: never, or its contents are unknown).
     pub fn repaint(f: *const Frame, age: u32) []const Viewport {
         return f.repaints[if (age > f.ages) 0 else age].slice();
+    }
+
+    /// What a buffer last drawn `age` frames ago may move within it (on the
+    /// CPU: `software.Image.copyWithin`) and then draw only `repaint` of,
+    /// instead of drawing `repaint(age)`; null if it may not.
+    pub fn copy(f: *const Frame, age: u32) ?*const Copy {
+        if (age == 0 or age > f.ages) return null;
+        return if (f.copies[age]) |*c| c else null;
     }
 };
 

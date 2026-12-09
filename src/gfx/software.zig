@@ -64,6 +64,39 @@ pub const Image = struct {
     pub fn clearViewports(img: Image, color: u32, viewports: []const Viewport) void {
         img.clearDamage(viewports, color);
     }
+
+    /// Moves what is within `area` by (`dx`, `dy`), within it: what moves
+    /// out of it goes, and what moves in leaves what was there (for a
+    /// scroll, where what comes into view is drawn after).
+    pub fn copyWithin(img: Image, area: Viewport, dx: i32, dy: i32) void {
+        if (dx == 0 and dy == 0) return;
+        const w: i32 = @intCast(img.width);
+        const h: i32 = @intCast(img.height);
+        const ax0 = std.math.clamp(area.x, 0, w);
+        const ay0 = std.math.clamp(area.y, 0, h);
+        const ax1 = std.math.clamp(area.x + @as(i32, @intCast(area.width)), 0, w);
+        const ay1 = std.math.clamp(area.y + @as(i32, @intCast(area.height)), 0, h);
+        // Where it goes: the area, less what nothing moves into.
+        const x0 = @max(ax0, ax0 + dx);
+        const x1 = @min(ax1, ax1 + dx);
+        const y0 = @max(ay0, ay0 + dy);
+        const y1 = @min(ay1, ay1 + dy);
+        if (x0 >= x1 or y0 >= y1) return;
+        const s: isize = @intCast(img.rowStride());
+        const len: usize = @intCast(x1 - x0);
+        const rows: usize = @intCast(y1 - y0);
+        for (0..rows) |i| {
+            // Rows moving down are moved bottom first, so none is
+            // overwritten before it is moved; and up, top first.
+            const y: isize = if (dy > 0) y1 - 1 - @as(isize, @intCast(i)) else y0 + @as(isize, @intCast(i));
+            const to: usize = @intCast(y * s + x0);
+            const from: usize = @intCast((y - dy) * s + (x0 - dx));
+            if (to < from)
+                std.mem.copyForwards(u32, img.pixels[to..][0..len], img.pixels[from..][0..len])
+            else
+                std.mem.copyBackwards(u32, img.pixels[to..][0..len], img.pixels[from..][0..len]);
+        }
+    }
 };
 
 /// Software implementation of `gfx.Renderer`. Target passed to `record` or
@@ -111,10 +144,6 @@ pub fn renderWithDamage(c: *const Canvas, img: Image, damage: ?[]const Viewport)
 }
 
 fn renderClipped(c: *const Canvas, img: Image, region: Viewport) void {
-    const f_w: f32 = @floatFromInt(img.width);
-    const f_h: f32 = @floatFromInt(img.height);
-    const stride = img.rowStride();
-
     const rx0: i32 = @max(region.x, 0);
     const ry0: i32 = @max(region.y, 0);
     const rx1: i32 = @min(region.x + @as(i32, @intCast(region.width)), @as(i32, @intCast(img.width)));
@@ -145,49 +174,77 @@ fn renderClipped(c: *const Canvas, img: Image, region: Viewport) void {
         const by1: i32 = @intFromFloat(@ceil(b.bounds.y + b.bounds.h));
         if (bx1 <= clip_x0 or bx0 >= clip_x1 or by1 <= clip_y0 or by0 >= clip_y1) continue;
 
-        var t: usize = 0;
-        while (t + 3 * floats <= verts.len) : (t += 3 * floats) {
-            // Two triangles making a rectangle, upright and of one colour
-            // (a box, a glyph): filled row by row, as a rectangle.
-            if (b.kind != .shape and b.kind != .image and t + 6 * floats <= verts.len) {
-                if (Rect.of(verts[t..][0 .. 6 * floats], floats, b.kind, f_w, f_h)) |r| {
-                    r.fill(verts[t..][0..floats], b.kind, c.atlas, .{ clip_x0, clip_y0, clip_x1, clip_y1 }, img.pixels, stride);
-                    t += 3 * floats;
-                    continue;
-                }
+        const clip: [4]i32 = .{ clip_x0, clip_y0, clip_x1, clip_y1 };
+        const spans = b.spans.items;
+        if (spans.len == 0 or spans[0].start != 0) {
+            drawVertices(c, b, verts, clip, img);
+            continue;
+        }
+        // Only the runs of it that draw here.
+        for (spans, 0..) |span, k| {
+            const end = if (k + 1 < spans.len) spans[k + 1].start else verts.len;
+            const sx0: i32 = @intFromFloat(@floor(span.bounds.x));
+            const sy0: i32 = @intFromFloat(@floor(span.bounds.y));
+            const sx1: i32 = @intFromFloat(@ceil(span.bounds.x + span.bounds.w));
+            const sy1: i32 = @intFromFloat(@ceil(span.bounds.y + span.bounds.h));
+            if (sx1 <= clip_x0 or sx0 >= clip_x1 or sy1 <= clip_y0 or sy0 >= clip_y1) continue;
+            drawVertices(c, b, verts[span.start..end], clip, img);
+        }
+    }
+}
+
+/// Draws `verts` (of `b`, whole triangles) within `clip` (x0, y0, x1, y1).
+fn drawVertices(c: *const Canvas, b: *const canvas_mod.Batch, verts: []const f32, clip: [4]i32, img: Image) void {
+    const floats = canvas_mod.floatsPerVertex(b.kind);
+    const f_w: f32 = @floatFromInt(img.width);
+    const f_h: f32 = @floatFromInt(img.height);
+    const stride = img.rowStride();
+    const clip_x0 = clip[0];
+    const clip_y0 = clip[1];
+    const clip_x1 = clip[2];
+    const clip_y1 = clip[3];
+    var t: usize = 0;
+    while (t + 3 * floats <= verts.len) : (t += 3 * floats) {
+        // Two triangles making a rectangle, upright and of one colour
+        // (a box, a glyph): filled row by row, as a rectangle.
+        if (b.kind != .shape and b.kind != .image and t + 6 * floats <= verts.len) {
+            if (Rect.of(verts[t..][0 .. 6 * floats], floats, b.kind, f_w, f_h)) |r| {
+                r.fill(verts[t..][0..floats], b.kind, c.atlas, .{ clip_x0, clip_y0, clip_x1, clip_y1 }, img.pixels, stride);
+                t += 3 * floats;
+                continue;
             }
-            const tri = [3][]const f32{
-                verts[t..][0..floats],
-                verts[t + floats ..][0..floats],
-                verts[t + 2 * floats ..][0..floats],
+        }
+        const tri = [3][]const f32{
+            verts[t..][0..floats],
+            verts[t + floats ..][0..floats],
+            verts[t + 2 * floats ..][0..floats],
+        };
+        var p: [3][2]f32 = undefined;
+        for (tri, &p) |vert, *q| {
+            q.* = .{
+                (vert[0] + 1.0) * 0.5 * f_w,
+                (1.0 - vert[1]) * 0.5 * f_h,
             };
-            var p: [3][2]f32 = undefined;
-            for (tri, &p) |vert, *q| {
-                q.* = .{
-                    (vert[0] + 1.0) * 0.5 * f_w,
-                    (1.0 - vert[1]) * 0.5 * f_h,
-                };
-            }
-            const area = edge(p[0], p[1], p[2]);
-            if (area == 0) continue;
+        }
+        const area = edge(p[0], p[1], p[2]);
+        if (area == 0) continue;
 
-            var x0: i32 = @intFromFloat(@floor(@min(p[0][0], @min(p[1][0], p[2][0]))));
-            var y0: i32 = @intFromFloat(@floor(@min(p[0][1], @min(p[1][1], p[2][1]))));
-            var x1: i32 = @intFromFloat(@ceil(@max(p[0][0], @max(p[1][0], p[2][0]))));
-            var y1: i32 = @intFromFloat(@ceil(@max(p[0][1], @max(p[1][1], p[2][1]))));
-            x0 = @max(x0, clip_x0);
-            y0 = @max(y0, clip_y0);
-            x1 = @min(x1, clip_x1);
-            y1 = @min(y1, clip_y1);
-            if (x0 >= x1 or y0 >= y1) continue;
+        var x0: i32 = @intFromFloat(@floor(@min(p[0][0], @min(p[1][0], p[2][0]))));
+        var y0: i32 = @intFromFloat(@floor(@min(p[0][1], @min(p[1][1], p[2][1]))));
+        var x1: i32 = @intFromFloat(@ceil(@max(p[0][0], @max(p[1][0], p[2][0]))));
+        var y1: i32 = @intFromFloat(@ceil(@max(p[0][1], @max(p[1][1], p[2][1]))));
+        x0 = @max(x0, clip_x0);
+        y0 = @max(y0, clip_y0);
+        x1 = @min(x1, clip_x1);
+        y1 = @min(y1, clip_y1);
+        if (x0 >= x1 or y0 >= y1) continue;
 
-            switch (b.kind) {
-                .@"opaque" => rasterizeOpaque(tri, p, area, x0, y0, x1, y1, img.pixels, stride),
-                .solid => rasterizeSolid(tri, p, area, x0, y0, x1, y1, img.pixels, stride),
-                .shape => rasterizeShape(tri, p, area, x0, y0, x1, y1, img.pixels, stride),
-                .text => if (c.atlas) |atlas| rasterizeText(tri, p, area, x0, y0, x1, y1, atlas, img.pixels, stride),
-                .image => if (b.image) |pic| rasterizeImage(tri, p, area, x0, y0, x1, y1, pic, img.pixels, stride),
-            }
+        switch (b.kind) {
+            .@"opaque" => rasterizeOpaque(tri, p, area, x0, y0, x1, y1, img.pixels, stride),
+            .solid => rasterizeSolid(tri, p, area, x0, y0, x1, y1, img.pixels, stride),
+            .shape => rasterizeShape(tri, p, area, x0, y0, x1, y1, img.pixels, stride),
+            .text => if (c.atlas) |atlas| rasterizeText(tri, p, area, x0, y0, x1, y1, atlas, img.pixels, stride),
+            .image => if (b.image) |pic| rasterizeImage(tri, p, area, x0, y0, x1, y1, pic, img.pixels, stride),
         }
     }
 }
@@ -854,6 +911,26 @@ fn expectNear(want: u32, got: u32, tolerance: i32) !void {
             return error.TestExpectedEqual;
         }
     }
+}
+
+test "copying within an area moves its pixels, and leaves what moves in" {
+    var px: [6 * 5]u32 = undefined;
+    for (&px, 0..) |*p, i| p.* = @intCast(i);
+    const img: Image = .{ .pixels = &px, .width = 6, .height = 5 };
+    // Columns 1 to 4, rows 0 to 3: moved down 1 and left 1.
+    img.copyWithin(.{ .x = 1, .y = 0, .width = 4, .height = 4 }, -1, 1);
+    for (0..5) |y| for (0..6) |x| {
+        const inside = x >= 1 and x < 4 and y >= 1 and y < 4;
+        const want: usize = if (inside) (y - 1) * 6 + x + 1 else y * 6 + x;
+        try std.testing.expectEqual(@as(u32, @intCast(want)), img.at(@intCast(x), @intCast(y)));
+    };
+    // Up and right, in place.
+    for (&px, 0..) |*p, i| p.* = @intCast(i);
+    img.copyWithin(.{ .x = 0, .y = 0, .width = 6, .height = 5 }, 2, -3);
+    try std.testing.expectEqual(@as(u32, 3 * 6 + 0), img.at(2, 0));
+    try std.testing.expectEqual(@as(u32, 4 * 6 + 3), img.at(5, 1));
+    // Not moved into: as it was.
+    try std.testing.expectEqual(@as(u32, 2 * 6 + 1), img.at(1, 2));
 }
 
 test "rounded rectangles: solid inside, clear outside, smooth corners and edges" {

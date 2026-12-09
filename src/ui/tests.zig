@@ -4565,3 +4565,137 @@ test "two fingers pinch: what is under them is told how much further apart they 
     u.touchUp(3);
     try testing.expectEqual(@as(u32, 2), Pinched.presses);
 }
+
+/// A window of three buffers, drawn into in the order a test says (so
+/// that they are of every age).
+const ThreeBufferWin = struct {
+    const w = 320;
+    const h = 240;
+    width: u32 = w,
+    height: u32 = h,
+    pixels: [3][w * h]u32 = .{ @splat(0), @splat(0), @splat(0) },
+    drawn: [3]u64 = .{ 0, 0, 0 },
+    frames: u64 = 0,
+    /// The buffer the next frame is drawn into.
+    next: usize = 0,
+    back: usize = 0,
+
+    pub fn size(win: *const ThreeBufferWin) [2]u32 {
+        return .{ win.width, win.height };
+    }
+    pub fn beginSoftwareFrame(win: *ThreeBufferWin) !gfx.software.Image {
+        win.back = win.next;
+        return .{ .pixels = &win.pixels[win.back], .width = w, .height = h };
+    }
+    pub fn bufferAge(win: *const ThreeBufferWin) u32 {
+        const d = win.drawn[win.back];
+        return if (d == 0) 0 else @intCast(win.frames + 1 - d);
+    }
+    pub fn showDamaged(win: *ThreeBufferWin, _: ?[]const gfx.Viewport) !void {
+        win.frames += 1;
+        win.drawn[win.back] = win.frames;
+    }
+};
+
+/// Buttons in a scroll view with a background (one of them counting the
+/// frames), a box over its top right corner, and a line of text above it.
+const ScrolledButtons = struct {
+    frame: u32 = 0,
+
+    fn nothing(_: *const ScrolledButtons) void {}
+
+    pub fn build(self: *const ScrolledButtons, cx: *Context) Widget {
+        var rows: [30]Widget = undefined;
+        for (&rows, 0..) |*r, i| r.* = cx.make(ui.OutlinedButton{
+            .label = if (i == 7) cx.fmt("Frame {d}", .{self.frame}) else cx.fmt("Row {d}", .{i}),
+            .on_press = .of(self, nothing),
+        });
+        return cx.make(ui.Column{ .cross_axis_alignment = .stretch, .children = cx.makeAll(.{
+            ui.Text{ .text = "Above" },
+            ui.Expanded{ .child = cx.make(ui.Overlay{ .children = cx.makeAll(.{
+                ui.ScrollView{ .background = .rgb(0xf0f0f0), .child = cx.make(ui.Column{ .spacing = 6, .cross_axis_alignment = .stretch, .children = &rows }) },
+                ui.Align{ .alignment = .top_right, .child = cx.make(ui.SizedBox{ .width = 40, .height = 30, .child = cx.make(ui.RoundedBox{ .color = red }) }) },
+            }) }) },
+        }) });
+    }
+};
+
+test "a scroll view with a background scrolls by moving its pixels, and every buffer shows the frame" {
+    // At 1 and 2 pixels a point.
+    for ([_]u32{ 1, 2 }) |scale| try scrollsByMoving(scale);
+}
+
+fn scrollsByMoving(scale: u32) !void {
+    const fira = try font.Font.init(fira_data);
+    const u = try ui.WindowUi.create(testing.allocator, testing.io, &fira);
+    defer u.destroy();
+    u.attachRenderer(u.shared.software_renderer.renderer(), false);
+    var win: ThreeBufferWin = .{};
+    u.attachWindow(&win, null);
+    u.scale = scale;
+    var root: ScrolledButtons = .{};
+    var want: [ThreeBufferWin.w * ThreeBufferWin.h]u32 = undefined;
+    // Scrolled down and up by different amounts, under a pointer that
+    // stays (hovering the buttons that pass under it), drawn into the
+    // buffers in an order that makes them of every age.
+    const scrolls = [_]f32{ 0, 5, 3, 0, -2, 7, 11, 0, -20, 4, 1, 0, 30, -3, 2, 6, 0, -9, 100, -100 };
+    const order = [_]usize{ 0, 1, 2, 0, 1, 2, 2, 1, 0, 0, 2, 1, 1, 2, 0, 1, 0, 2, 1, 0 };
+    var moved: usize = 0;
+    for (scrolls, order, 0..) |dy, buf, f| {
+        root.frame = @intCast(f);
+        const at: ui.Point = .{ 100 / @as(f32, @floatFromInt(scale)), 120 / @as(f32, @floatFromInt(scale)) };
+        if (f == 1) u.pointerMotion(at);
+        if (dy != 0) u.pointerScroll(at, 0, dy);
+        win.next = buf;
+        u.frame(ThreeBufferWin.w / scale, ThreeBufferWin.h / scale, f, root);
+        // The buffer's pixels are moved, for this frame.
+        const drawn = win.drawn[buf];
+        const age: u32 = if (drawn == 0) 0 else @intCast(win.frames + 1 - drawn);
+        if (u.framePacket(0xff000000).copy(age) != null) moved += 1;
+        _ = try u.present(&win, 0xff000000);
+        @memset(&want, 0xff000000);
+        var want_img: gfx.software.Image = .{ .pixels = &want, .width = ThreeBufferWin.w, .height = ThreeBufferWin.h };
+        try u.render(&want_img, null);
+        try testing.expectEqualSlices(u32, &want, &win.pixels[win.back]);
+    }
+    // It did move them, in buffers of every age.
+    try testing.expect(moved >= 8);
+}
+
+test "a scroll view with a background that scrolls damages only what scrolled into view, and what changed" {
+    const fira = try font.Font.init(fira_data);
+    const u = try ui.WindowUi.create(testing.allocator, testing.io, &fira);
+    defer u.destroy();
+    const root: ScrolledButtons = .{};
+    u.frame(320, 240, 0, root);
+    u.frame(320, 240, 1, root);
+    try testing.expect(!u.changed());
+    const view = find(u.root.?, ui.ScrollView).?;
+    const at = view.position();
+    // Scrolled 3 notches of 3 (9 pixels): the view changed (all but where
+    // the background shows before and after).
+    u.pointerScroll(.{ at[0] + 10, at[1] + 10 }, 0, 3);
+    u.frame(320, 240, 2, root);
+    const c = u.damage.copy.?;
+    try testing.expectEqual([2]f32{ 0, -9 }, c.d);
+    try testing.expectEqual(ui.Rect{ .x = at[0], .y = at[1], .w = view.size.w, .h = view.size.h }, c.area);
+    var plain: f32 = 0;
+    for (u.damaged()) |r| plain += r.w * r.h;
+    try testing.expect(plain >= view.size.w * view.size.h / 2);
+    // Moved, a buffer from the frame before draws the 9 rows that scrolled
+    // into view, and the bar and box over the view (drawn over what moved
+    // under them, and where it took them): a small part of it.
+    const plan = u.damage.copyPlan(1).?;
+    var drawn: f32 = 0;
+    for (plan.region.slice()) |r| drawn += r.w * r.h;
+    try testing.expect(drawn < view.size.w * view.size.h / 3);
+    var bottom = false;
+    for (plan.region.slice()) |r| bottom = bottom or (r.y <= at[1] + view.size.h - 9 and r.y + r.h >= at[1] + view.size.h and r.w >= view.size.w - 12);
+    try testing.expect(bottom);
+    // One from two frames ago: the same moves (it missed no other change).
+    try testing.expectEqual([2]f32{ 0, -9 }, u.damage.copyPlan(2).?.d);
+    // Nothing moves for the next frame, which changes nothing.
+    u.frame(320, 240, 3, root);
+    try testing.expect(!u.changed());
+    try testing.expect(u.damage.copy == null);
+}

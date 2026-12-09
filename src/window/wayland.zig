@@ -2945,6 +2945,15 @@ pub const WaylandWindow = struct {
 
     /// Applies rounded window corners and drop-shadow margin to the current
     /// back buffer for the `repainted` viewports (or the entire window if `null`).
+    /// How far into each corner of the frame being drawn its rounding
+    /// reaches (0 for a frame with square corners).
+    pub fn frameCorners(w: *const WaylandWindow) u32 {
+        const i = w.back orelse return 0;
+        const b = &w.buffers[i].?;
+        if (b.margin == 0) return 0;
+        return @as(u32, @intFromFloat(@ceil(corner_radius * @as(f32, @floatFromInt(@max(b.scale, 1)))))) + 1;
+    }
+
     pub fn finishFrame(w: *WaylandWindow, repainted: ?[]const gfx.Viewport) void {
         const i = w.back orelse return;
         const b = &w.buffers[i].?;

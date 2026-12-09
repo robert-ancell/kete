@@ -300,8 +300,41 @@ pub const Batch = struct {
     /// everything between shapes far apart: a grid's icons, say).
     areas: std.ArrayList(Rect) = .empty,
     clip: ?Rect,
+    /// Runs of its vertices, in order, and where they draw (in target
+    /// pixels): so that drawing a part of the target (what changed) skips
+    /// the rest. None if it could not keep them.
+    spans: std.ArrayList(Span) = .empty,
 
     pub const max_areas = 64;
+
+    /// Vertices from `start` (a float's index) to the next span's start
+    /// (or the end), drawing within `bounds`.
+    pub const Span = struct {
+        start: u32,
+        bounds: Rect,
+    };
+    /// About how many vertices a span has (a few shapes, or a line of
+    /// text), and the most spans a batch keeps.
+    const span_vertices = 48;
+    const max_spans = 4096;
+
+    /// Notes that what is appended next draws within `r`.
+    fn mark(b: *Batch, gpa: std.mem.Allocator, r: Rect) void {
+        const at: u32 = @intCast(b.floats.items.len);
+        const items = b.spans.items;
+        if (items.len > 0) {
+            const last = &items[items.len - 1];
+            if (at - last.start < span_vertices * floatsPerVertex(b.kind) or items.len == max_spans) {
+                last.bounds = last.bounds.unite(r);
+                return;
+            }
+        } else if (at > 0) return; // What came before is in none.
+        b.spans.append(gpa, .{ .start = at, .bounds = r }) catch {
+            if (b.spans.items.len == 0) return;
+            const last = &b.spans.items[b.spans.items.len - 1];
+            last.bounds = last.bounds.unite(r);
+        };
+    }
 
     pub fn vertexCount(b: *const Batch) u32 {
         return @intCast(b.floats.items.len / floatsPerVertex(b.kind));
@@ -377,6 +410,14 @@ pub const Canvas = struct {
     atlas: ?*Atlas = null,
     /// If set, every shape drawn is noted in it (see `Record`).
     recorder: ?*Record = null,
+    /// How far what is drawn has been scrolled up and left (logical
+    /// coordinates): shapes are noted as if they were not, so that what
+    /// only scrolled is noted the same (see `Record`).
+    hash_shift: Point = .{ 0, 0 },
+    /// A clip that stays where it is as what is drawn scrolls (a scroll
+    /// view's, in the target's pixels): noted as it is, where other clips
+    /// are noted unshifted.
+    fixed_clip: ?Rect = null,
 
     pub fn init(gpa: std.mem.Allocator) Canvas {
         return .{ .gpa = gpa };
@@ -386,10 +427,12 @@ pub const Canvas = struct {
         for (c.batches.items) |*b| {
             b.floats.deinit(c.gpa);
             b.areas.deinit(c.gpa);
+            b.spans.deinit(c.gpa);
         }
         for (c.spare.items) |*b| {
             b.floats.deinit(c.gpa);
             b.areas.deinit(c.gpa);
+            b.spans.deinit(c.gpa);
         }
         c.batches.deinit(c.gpa);
         c.spare.deinit(c.gpa);
@@ -418,9 +461,11 @@ pub const Canvas = struct {
             const b = &c.batches.items[i];
             b.floats.clearRetainingCapacity();
             b.areas.clearRetainingCapacity();
+            b.spans.clearRetainingCapacity();
             c.spare.append(c.gpa, b.*) catch {
                 b.floats.deinit(c.gpa);
                 b.areas.deinit(c.gpa);
+                b.spans.deinit(c.gpa);
             };
         }
         c.batches.clearRetainingCapacity();
@@ -431,6 +476,8 @@ pub const Canvas = struct {
         c.failed = false;
         c.atlas = null;
         c.recorder = null;
+        c.hash_shift = .{ 0, 0 };
+        c.fixed_clip = null;
     }
 
     /// Limits drawing to a rectangle (in logical coordinates, relative to the
@@ -499,7 +546,7 @@ pub const Canvas = struct {
         const color = c.faded(color_in);
         const s = c.scale;
         const bounds = c.moved(boundsOf(points)).outset(1);
-        c.note(.polygon, bounds, .{ c.origin, s, color }, std.mem.sliceAsBytes(points));
+        c.note(.polygon, bounds, .{ c.noted(c.origin), s, color }, std.mem.sliceAsBytes(points));
         var scaled: [geometry.max_points]Point = undefined;
         const n = @min(points.len, geometry.max_points);
         for (points[0..n], scaled[0..n]) |p, *out| {
@@ -525,7 +572,7 @@ pub const Canvas = struct {
             if (r.len > 0) bounds = if (bounds) |b| b.unite(boundsOf(r)) else boundsOf(r);
         }
         const area = c.moved(bounds orelse return).outset(1);
-        c.note(.path, area, .{ c.origin, s, color, hash.final() }, "");
+        c.note(.path, area, .{ c.noted(c.origin), s, color, hash.final() }, "");
         const points = c.gpa.alloc(Point, total) catch return c.fail();
         defer c.gpa.free(points);
         const scaled = c.gpa.alloc([]const Point, rings.len) catch return c.fail();
@@ -555,7 +602,7 @@ pub const Canvas = struct {
             hi = .{ @max(hi[0], k[0]), @max(hi[1], k[1]) };
         }
         const bounds = c.moved(.{ .x = lo[0], .y = lo[1], .w = hi[0] - lo[0], .h = hi[1] - lo[1] });
-        c.note(.shaded, bounds, .{ c.origin, s, color, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(corners)) }, "");
+        c.note(.shaded, bounds, .{ c.noted(c.origin), s, color, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(corners)) }, "");
         var sink: SolidSink = .{ .canvas = c, .bounds = bounds, .color = color };
         var i: usize = 0;
         while (i + 3 <= corners.len) : (i += 3) {
@@ -577,7 +624,7 @@ pub const Canvas = struct {
         const s = c.scale;
         const sw = width * s;
         const bounds = c.moved(boundsOf(points)).outset(sw * geometry.miter_limit / 2 + 1);
-        c.note(.polyline, bounds, .{ c.origin, s, color, width, closed }, std.mem.sliceAsBytes(points));
+        c.note(.polyline, bounds, .{ c.noted(c.origin), s, color, width, closed }, std.mem.sliceAsBytes(points));
         var scaled: [geometry.max_points]Point = undefined;
         const n = @min(points.len, geometry.max_points);
         for (points[0..n], scaled[0..n]) |p, *out| {
@@ -601,7 +648,7 @@ pub const Canvas = struct {
         // What the ends and the joins reach beyond the line.
         const reach = @max(sw * geometry.miter_limit / 2, sw / 2) + 1;
         const bounds = c.moved(boundsOf(points)).outset(reach);
-        c.note(.dashed, bounds, .{ c.origin, s, color, width, closed, dash.offset, dash.cap, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(dash.pattern)) }, std.mem.sliceAsBytes(points));
+        c.note(.dashed, bounds, .{ c.noted(c.origin), s, color, width, closed, dash.offset, dash.cap, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(dash.pattern)) }, std.mem.sliceAsBytes(points));
         // Fitted round a closed line.
         const stretch = if (closed) blk: {
             var length: f32 = 0;
@@ -778,7 +825,7 @@ pub const Canvas = struct {
         // Glyphs reach about an em above and below the baseline at most, and
         // an em before and after the text.
         const bounds = turn.rect(start - phys_size, start + (width + style.size) * s, base - 1.5 * phys_size, base + phys_size);
-        c.note(.text, bounds, .{ @intFromPtr(style.font), @intFromPtr(style.font.fallback), phys_size, px[0], px[1], @backingInt(direction), color }, text);
+        c.note(.text, bounds, .{ @intFromPtr(style.font), @intFromPtr(style.font.fallback), phys_size, c.notedPx(px), @backingInt(direction), color }, text);
         const b = c.batchFor(.text, bounds) orelse return end;
         var l = font.Layout.init(style, text, 0);
         var i: usize = 0;
@@ -889,7 +936,7 @@ pub const Canvas = struct {
         const alpha = alpha_in * c.opacity;
         const r = c.moved(dest_in);
         if (r.w <= 0 or r.h <= 0 or alpha <= 0 or img.width == 0 or img.height == 0) return;
-        c.note(.image, r, .{ img.id, img.version, alpha, r }, "");
+        c.note(.image, r, .{ img.id, img.version, alpha, c.notedRect(r) }, "");
         const b = c.batchForImage(img, r) orelse return;
         const corners = [4][4]f32{ .{ r.x, r.y, 0, 0 }, .{ r.x + r.w, r.y, 1, 0 }, .{ r.x + r.w, r.y + r.h, 1, 1 }, .{ r.x, r.y + r.h, 0, 1 } };
         var verts: [4][shaders.text_floats]f32 = undefined;
@@ -920,7 +967,7 @@ pub const Canvas = struct {
             y1 = @max(y1, k[1]);
         }
         const r = c.moved(.{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 });
-        c.note(.image_triangles, r, .{ img.id, img.version, alpha, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(corners)), c.origin, s }, "");
+        c.note(.image_triangles, r, .{ img.id, img.version, alpha, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(corners)), c.noted(c.origin), s }, "");
         const b = c.batchForImage(img, r) orelse return;
         const n = corners.len / 3 * 3;
         const out = c.vertices(b, shaders.text_floats, n) orelse return;
@@ -939,7 +986,7 @@ pub const Canvas = struct {
         if (r.w <= 0 or r.h <= 0 or color.a <= 0) return;
         const filled = stroke_in >= fill_stroke;
         const stroke = if (filled) fill_stroke else stroke_in * s;
-        c.note(.rounded_rect, r.outset(1), .{ r, radii_in, stroke, color }, "");
+        c.note(.rounded_rect, r.outset(1), .{ c.notedRect(r), radii_in, stroke, color }, "");
         const hw = r.w / 2;
         const hh = r.h / 2;
         const limit = @min(hw, hh);
@@ -1062,7 +1109,7 @@ pub const Canvas = struct {
             len += bytes.len;
         }
         if (data.len == 0) {
-            if (c.clip) |clip| {
+            if (c.notedClip()) |clip| {
                 const clip_bytes = std.mem.asBytes(&clip);
                 @memcpy(buf[len..][0..clip_bytes.len], clip_bytes);
                 len += clip_bytes.len;
@@ -1071,10 +1118,33 @@ pub const Canvas = struct {
         } else {
             rec.hash.update(buf[0..len]);
             rec.hash.update(data);
-            if (c.clip) |clip| rec.hash.update(std.mem.asBytes(&clip));
+            if (c.notedClip()) |clip| rec.hash.update(std.mem.asBytes(&clip));
         }
         const area = if (c.clip) |clip| bounds.intersect(clip) orelse return else bounds;
         rec.bounds = if (rec.bounds) |b| b.unite(area) else area;
+    }
+
+    /// `p` (logical coordinates) as noted: unshifted (see `hash_shift`).
+    fn noted(c: *const Canvas, p: Point) Point {
+        return .{ p[0] + c.hash_shift[0], p[1] + c.hash_shift[1] };
+    }
+
+    /// `p` (the target's pixels) as noted.
+    fn notedPx(c: *const Canvas, p: Point) Point {
+        return .{ p[0] + c.hash_shift[0] * c.scale, p[1] + c.hash_shift[1] * c.scale };
+    }
+
+    /// `r` (the target's pixels) as noted.
+    fn notedRect(c: *const Canvas, r: Rect) Rect {
+        const p = c.notedPx(.{ r.x, r.y });
+        return .{ .x = p[0], .y = p[1], .w = r.w, .h = r.h };
+    }
+
+    /// The clip as noted: a fixed one as it is, others unshifted.
+    fn notedClip(c: *const Canvas) ?Rect {
+        const clip = c.clip orelse return null;
+        if (c.fixed_clip) |f| if (std.meta.eql(f, clip)) return clip;
+        return c.notedRect(clip);
     }
 
     // --- Batches ----------------------------------------------------------------
@@ -1130,6 +1200,7 @@ pub const Canvas = struct {
         }
         if (found) |b| {
             b.cover(c.gpa, bounds);
+            b.mark(c.gpa, bounds);
             return b;
         }
         var b: Batch = if (c.spare.pop()) |s| s else .{ .kind = kind, .bounds = bounds, .clip = null };
@@ -1139,9 +1210,12 @@ pub const Canvas = struct {
         b.clip = c.clip;
         b.areas.clearRetainingCapacity();
         b.areas.append(c.gpa, bounds) catch {};
+        b.spans.clearRetainingCapacity();
+        b.mark(c.gpa, bounds);
         c.batches.append(c.gpa, b) catch {
             b.floats.deinit(c.gpa);
             b.areas.deinit(c.gpa);
+            b.spans.deinit(c.gpa);
             c.failed = true;
             return null;
         };

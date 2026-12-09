@@ -611,8 +611,11 @@ pub const WidgetNode = struct {
     /// only the children that show (`realize`), so that `realizeIn` has
     /// something to do here. Set when it is built.
     realizes: bool = false,
-    /// What it drew when last painted (to find what changed).
+    /// What it drew when last painted (to find what changed): its own
+    /// `paint`, and what it drew over its children (`paint_over`, and its
+    /// overflow's stripes).
     paint: @import("damage.zig").Painted = .{},
+    paint_over: @import("damage.zig").Painted = .{},
     /// The theme it is in, if not the app's: its parent's, or one a
     /// `Themed` gives (set as it is built; see `theme`).
     theme_ptr: ?*const Theme = null,

@@ -585,9 +585,6 @@ pub const WindowUi = struct {
     cached_tb_min: Size = .{},
     /// What changed in the last frame (and the frames before).
     damage: damage_mod.Tracker = .{},
-    /// Counts nodes as they are painted (their order is part of what they
-    /// draw).
-    paint_order: u64 = 0,
     /// How many scroll views are laying out their children.
     scrolling: u32 = 0,
 
@@ -1213,14 +1210,21 @@ pub const WindowUi = struct {
         const s = @max(ui.scale, 1);
         ui.logical_size = .{ width, height };
         ui.frame_size = .{ width * s, height * s };
-        ui.paint_order = 0;
+        ui.damage.layer = .before;
         var p: Painter = .{ .ui = ui, .node = r };
         const overlay = ui.hasControlsOverlay();
+        // Each in its place in the order they are painted in.
+        p.order = 1;
         if (tb) |t| if (!overlay) p.paintNode(t);
+        p.order = 2;
         p.paintNode(r);
+        p.order = 3;
         if (tb) |t| if (overlay) p.paintNode(t);
+        p.order = 4;
         if (drag) |d| p.paintNode(d);
+        p.order = 5;
         if (menu) |m| if (ui.menu_popup == null) p.paintNode(m);
+        p.order = 6;
         if (tooltip) |tt| if (ui.tooltip_popup == null) p.paintNode(tt);
         ui.main_segments = ui.segments.items.len;
         if (menu) |m| if (ui.menu_popup) |*layer| ui.paintPopup(m, layer);
@@ -1549,7 +1553,20 @@ pub const WindowUi = struct {
         comptime std.debug.assert(damage_mod.Region.max_rects <= gfx.frame.Damage.max_rects);
         f.ages = @intCast(ui.damage.known + 1);
         for (f.repaints[0 .. @as(usize, f.ages) + 1], 0..) |*r, age| r.* = damageOf(&ui.damage.repaint(@intCast(age)));
+        // A scroll view's pixels moved, for a buffer that has them.
+        for (f.copies[1 .. @as(usize, f.ages) + 1], 1..) |*c, age| if (ui.damage.copyPlan(@intCast(age))) |plan| {
+            c.* = .{
+                .area = viewportOf(plan.area),
+                .dx = @intFromFloat(plan.d[0]),
+                .dy = @intFromFloat(plan.d[1]),
+                .repaint = damageOf(&plan.region),
+            };
+        };
         return f;
+    }
+
+    fn viewportOf(r: geometry.Rect) gfx.Viewport {
+        return .{ .x = @intFromFloat(r.x), .y = @intFromFloat(r.y), .width = @intFromFloat(r.w), .height = @intFromFloat(r.h) };
     }
 
     fn damageOf(region: *const damage_mod.Region) gfx.frame.Damage {

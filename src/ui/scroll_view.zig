@@ -96,6 +96,11 @@ pub const ScrollView = struct {
     reveal: ?u64 = null,
     /// What the app moves it with, and reads where it is from.
     controller: ?*ScrollController = null,
+    /// A colour to fill it with, under its content. Opaque, it scrolls by
+    /// moving what was drawn of it, and draws only what scrolls into view
+    /// (and what changed): far less to draw on the CPU, where the pixels
+    /// of a window's buffer are moved (see `Painter.scrollContent`).
+    background: ?gfx.Color = null,
 
     pub const clips_children = true;
     pub const scrolls = true;
@@ -111,6 +116,8 @@ pub const ScrollView = struct {
         /// The last `reveal` scrolled to.
         revealed: ?u64 = null,
         hovered: bool = false,
+        /// How far its content was scrolled when last painted.
+        painted_offset: f32 = 0,
 
         pub fn maxOffset(s: *const State) f32 {
             return @max(s.content - s.viewport, 0);
@@ -206,6 +213,17 @@ pub const ScrollView = struct {
             .w = if (std.math.isFinite(width)) width else size.w + bar,
             .h = min_h,
         });
+    }
+
+    pub fn paint(self: *const ScrollView, n: *Node, p: *Painter) void {
+        const bg = self.background orelse return;
+        const s = n.state(State);
+        p.canvas().fillRect(.{ .x = 0, .y = 0, .w = n.size.w, .h = n.size.h }, bg);
+        if (bg.a < 1) return;
+        // As its child is placed.
+        const by = @round(s.offset);
+        p.scrollContent(.{ 0, by }, if (n.paint.valid) .{ 0, s.painted_offset } else null);
+        s.painted_offset = by;
     }
 
     pub fn paintOver(self: *const ScrollView, n: *Node, p: *Painter) void {

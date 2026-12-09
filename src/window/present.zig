@@ -54,11 +54,50 @@ pub const Presenter = struct {
             };
         }
         var f = try win.beginSoftwareFrame();
-        const vps = frame.repaint(f.age);
+        var vps = frame.repaint(f.age);
+        // What scrolled is moved in the buffer, and only what came into
+        // view (and what changed) drawn.
+        var copied: [gfx.frame.Damage.max_rects + 8]Viewport = undefined;
+        if (frame.copy(f.age)) |c| {
+            f.target.copyWithin(c.area, c.dx, c.dy);
+            vps = withCorners(&copied, c, f.corners, f.target.width, f.target.height);
+        }
         f.target.clearViewports(frame.clear, gfx.renderer.uncovered(&uncovered_buf, vps, frame.segments));
         try r.renderSegments(frame.canvases, frame.segments, &f.target, vps);
         f.finish(vps);
         try f.show(frame.damage.slice());
+    }
+
+    /// `c.repaint`, and, for a window that rounds its frames' corners
+    /// (`corners` into each), what moved out of a corner (drawn over by the
+    /// window) and what moved into it (to be drawn over again), in `out`.
+    fn withCorners(out: []Viewport, c: *const gfx.Frame.Copy, corners: u32, width: u32, height: u32) []const Viewport {
+        var len: usize = 0;
+        for (c.repaint.slice()) |v| {
+            out[len] = v;
+            len += 1;
+        }
+        if (corners == 0) return out[0..len];
+        const k: i32 = @intCast(@min(corners, width, height));
+        const w: i32 = @intCast(width);
+        const h: i32 = @intCast(height);
+        for ([4][2]i32{ .{ 0, 0 }, .{ w - k, 0 }, .{ 0, h - k }, .{ w - k, h - k } }) |at| {
+            const corner: Viewport = .{ .x = at[0], .y = at[1], .width = @intCast(k), .height = @intCast(k) };
+            const in = intersection(corner, c.area) orelse continue;
+            out[len] = in;
+            out[len + 1] = intersection(.{ .x = in.x + c.dx, .y = in.y + c.dy, .width = in.width, .height = in.height }, c.area) orelse in;
+            len += 2;
+        }
+        return out[0..len];
+    }
+
+    fn intersection(a: Viewport, b: Viewport) ?Viewport {
+        const x0 = @max(a.x, b.x);
+        const y0 = @max(a.y, b.y);
+        const x1 = @min(a.x + @as(i32, @intCast(a.width)), b.x + @as(i32, @intCast(b.width)));
+        const y1 = @min(a.y + @as(i32, @intCast(a.height)), b.y + @as(i32, @intCast(b.height)));
+        if (x0 >= x1 or y0 >= y1) return null;
+        return .{ .x = x0, .y = y0, .width = @intCast(x1 - x0), .height = @intCast(y1 - y0) };
     }
 
     /// Draws `frame` whole into `popup`'s next buffer, and shows it; false if
@@ -128,4 +167,19 @@ test "a frame is drawn where its buffer's age says, and what changed is shown" {
     try testing.expectEqual(@as(u32, 0xff000000), win.pixels[w / 2]);
     try testing.expectEqual(@as(usize, 1), win.shown_len);
     try testing.expectEqual(@as(u32, w / 2), win.shown[0].width);
+}
+
+test "pixels moved in a window with rounded corners: its corners are drawn again, and what moved out of them" {
+    var c: gfx.Frame.Copy = .{ .area = .{ .x = 0, .y = 5, .width = 20, .height = 15 }, .dx = 0, .dy = -3 };
+    c.repaint.add(.{ .x = 0, .y = 17, .width = 20, .height = 3 });
+    var out: [gfx.frame.Damage.max_rects + 8]Viewport = undefined;
+    // Square corners: only what the frame says.
+    try std.testing.expectEqual(@as(usize, 1), Presenter.withCorners(&out, &c, 0, 20, 20).len);
+    // Corners 4 pixels deep: the bottom two are in the area, so they, and
+    // where what was in them went, 3 pixels up.
+    const vps = Presenter.withCorners(&out, &c, 4, 20, 20);
+    try std.testing.expectEqual(@as(usize, 5), vps.len);
+    try std.testing.expectEqual(Viewport{ .x = 0, .y = 16, .width = 4, .height = 4 }, vps[1]);
+    try std.testing.expectEqual(Viewport{ .x = 0, .y = 13, .width = 4, .height = 4 }, vps[2]);
+    try std.testing.expectEqual(Viewport{ .x = 16, .y = 16, .width = 4, .height = 4 }, vps[3]);
 }

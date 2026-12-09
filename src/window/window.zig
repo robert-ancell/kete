@@ -607,6 +607,10 @@ pub const PopupPlacement = struct {
 /// (`Window.cutouts`).
 pub const max_cutouts = 4;
 
+fn noFrameCorners(_: *anyopaque) u32 {
+    return 0;
+}
+
 /// Generic window interface (`Window.of(&impl)`).
 pub const Window = struct {
     /// The window it stands for (a pointer to a backend's window).
@@ -663,6 +667,10 @@ pub const Window = struct {
         beginMetalFrame: *const fn (ptr: *anyopaque) ?gfx.MetalTarget,
         beginD3D11Frame: *const fn (ptr: *anyopaque, device: *anyopaque) ?gfx.D3D11Target,
         bufferAge: *const fn (ptr: *anyopaque) u32,
+        /// How far into each corner of its frames the window draws over
+        /// them itself (rounding them): pixels moved within a frame must
+        /// not take that with them. 0 for nothing.
+        frameCorners: *const fn (ptr: *anyopaque) u32 = noFrameCorners,
         finishFrame: *const fn (ptr: *anyopaque, repainted: ?[]const gfx.Viewport) void,
         showDamaged: *const fn (ptr: *anyopaque, damage: ?[]const gfx.Viewport) anyerror!void,
         close: *const fn (ptr: *anyopaque) void,
@@ -910,6 +918,10 @@ pub const Window = struct {
                 if (@hasDecl(T, "bufferAge")) return self(p).bufferAge();
                 return 0;
             }
+            fn frameCornersFn(p: *anyopaque) u32 {
+                if (@hasDecl(T, "frameCorners")) return self(p).frameCorners();
+                return 0;
+            }
             fn finishFrameFn(p: *anyopaque, repainted: ?[]const gfx.Viewport) void {
                 if (@hasDecl(T, "finishFrame")) self(p).finishFrame(repainted);
             }
@@ -999,6 +1011,7 @@ pub const Window = struct {
                 .beginMetalFrame = beginMetalFrameFn,
                 .beginD3D11Frame = beginD3D11FrameFn,
                 .bufferAge = bufferAgeFn,
+                .frameCorners = frameCornersFn,
                 .finishFrame = finishFrameFn,
                 .showDamaged = showDamagedFn,
                 .close = closeFn,
@@ -1251,7 +1264,7 @@ pub const Window = struct {
     /// software renderer, or an error if the window cannot give one.
     pub fn beginSoftwareFrame(w: Window) !SoftwareFrame {
         const target = try w.vtable.beginSoftwareFrame(w.ptr);
-        return .{ .win = w, .target = target, .age = w.vtable.bufferAge(w.ptr) };
+        return .{ .win = w, .target = target, .age = w.vtable.bufferAge(w.ptr), .corners = w.vtable.frameCorners(w.ptr) };
     }
     /// Begins the next frame, to be drawn into a dmabuf by the GPU directly, or
     /// null if the window cannot give one (not Linux, or the frame is in shared
@@ -1559,6 +1572,9 @@ pub fn WindowFrame(comptime Target: type) type {
         /// How many frames ago the buffer was last drawn: 1 if in the frame
         /// before, 0 if never.
         age: u32,
+        /// How far into each corner the window draws over the frame
+        /// (`Window.VTable.frameCorners`).
+        corners: u32 = 0,
 
         /// Draws the window's own decorations over the `repainted` parts of
         /// the frame (or all of it if null).

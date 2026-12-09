@@ -55,6 +55,16 @@ pub const Painter = struct {
     /// Whether what is painted damages the window (not in a popup, which
     /// is drawn whole).
     track_damage: bool = true,
+    /// Where the node being painted is in the order things are painted
+    /// in: its parent's place and its own among its siblings (so that
+    /// what is not painted, scrolled out of view, moves no other's).
+    order: u64 = 0,
+    /// How far what is painted has been scrolled up and left, in scroll
+    /// views that move their pixels as they scroll (see
+    /// `gfx.Canvas.hash_shift`).
+    shift: Point = .{ 0, 0 },
+    /// The clip of the innermost such scroll view's content.
+    fixed_clip: ?Rect = null,
 
     /// The theme the widget being painted is in.
     pub fn theme(p: *const Painter) *const @import("theme.zig").Theme {
@@ -70,7 +80,29 @@ pub const Painter = struct {
         c.setOpacity(p.opacity);
         c.clip = if (p.clip) |r| scaleRect(r, c.scale) else null;
         c.recorder = p.rec;
+        c.hash_shift = p.shift;
+        c.fixed_clip = if (p.fixed_clip) |r| scaleRect(r, c.scale) else null;
         return c;
+    }
+
+    /// Scrolls what the node paints in it (a scroll view's content) up and
+    /// left by `by` (logical pixels, whole), from `from` when it was last
+    /// painted (null if it was not). Its content must be clipped to its
+    /// box (`clipTo` first), over an opaque background it has painted. If
+    /// nothing is turned or scaled, the frame moves the pixels it has of
+    /// it, and draws only what scrolled into view (and what changed). Only
+    /// one scroll view's pixels move in a frame: the others' are drawn
+    /// again.
+    pub fn scrollContent(p: *Painter, by: Point, from: ?Point) void {
+        p.shift = .{ p.shift[0] + by[0], p.shift[1] + by[1] };
+        p.fixed_clip = p.clip;
+        if (!p.track_damage or p.transform != null or p.opacity < 1) return;
+        const was = from orelse return;
+        const clip = p.clip orelse return;
+        const change: Point = .{ by[0] - was[0], by[1] - was[1] };
+        if (change[0] == 0 and change[1] == 0) return;
+        const s: f32 = @floatFromInt(@max(p.ui.scale, 1));
+        _ = p.ui.damage.scrollCopy(p.node, scaleRect(clip, s), change, .{ -change[0] * s, -change[1] * s });
     }
 
     /// Draws a line of text with its baseline at `baseline`; returns the
@@ -207,12 +239,18 @@ pub const Painter = struct {
         const saved_node = p.node;
         const saved_transform = p.transform;
         const saved_opacity = p.opacity;
+        const saved_order = p.order;
+        const saved_shift = p.shift;
+        const saved_fixed_clip = p.fixed_clip;
         defer {
             p.origin = saved_origin;
             p.clip = saved_clip;
             p.node = saved_node;
             p.transform = saved_transform;
             p.opacity = saved_opacity;
+            p.order = saved_order;
+            p.shift = saved_shift;
+            p.fixed_clip = saved_fixed_clip;
         }
         p.node = n;
         p.origin = .{ p.origin[0] + n.offset[0], p.origin[1] + n.offset[1] };
@@ -236,26 +274,44 @@ pub const Painter = struct {
         if (overflowing or n.widget.vtable.clips_children) p.clip = intersect(p.clip, shown);
         if (p.clip) |c| if (c.w <= 0 or c.h <= 0) return;
 
+        const order = p.order;
         var rec: gfx.Record = .{};
-        rec.hash.update(std.mem.asBytes(&p.ui.paint_order));
-        p.ui.paint_order += 1;
+        rec.hash.update(std.mem.asBytes(&order));
         const saved_rec = p.rec;
         defer p.rec = saved_rec;
         p.rec = &rec;
 
+        const damage = &p.ui.damage;
         const vt = n.widget.vtable;
+        // Its own drawing, at the shift it is drawn at (its paint may
+        // scroll what is in it).
+        const own_shift = p.shift;
         if (vt.paint) |f| f(n.widget.ptr, n, p);
+        if (p.track_damage) damage.painted(&n.paint, &rec, own_shift);
+        // A scroll view whose pixels move: what is in it moves with them,
+        // and what is drawn after is drawn over them.
+        const copies = p.track_damage and damage.copy_node == n;
+        if (copies) damage.layer = .content;
         var reaches_out = false;
-        for (n.children.items) |ch| {
+        for (n.children.items, 0..) |ch, i| {
+            p.order = std.hash.Wyhash.hash(order, std.mem.asBytes(&i));
             p.paintNode(ch);
             reaches_out = reaches_out or ch.reaches_out or ch.overhangs or ch.widget.vtable.paint_transform != null;
         }
+        if (copies) damage.layer = .after;
         n.reaches_out = reaches_out and !(overflowing or n.widget.vtable.clips_children);
         p.node = n;
-        p.rec = &rec;
-        if (vt.paint_over) |f| f(n.widget.ptr, n, p);
-        if (overflowing) p.paintOverflow(n, box);
-        if (p.track_damage) p.ui.damage.painted(n, &rec);
+        p.shift = own_shift;
+        p.fixed_clip = saved_fixed_clip;
+        if (vt.paint_over != null or overflowing) {
+            var over: gfx.Record = .{};
+            over.hash.update(std.mem.asBytes(&order));
+            over.hash.update("over");
+            p.rec = &over;
+            if (vt.paint_over) |f| f(n.widget.ptr, n, p);
+            if (overflowing) p.paintOverflow(n, box);
+            if (p.track_damage) damage.painted(&n.paint_over, &over, own_shift);
+        }
     }
 
     /// Stripes along each edge that something reaches past.
@@ -280,6 +336,8 @@ pub const Painter = struct {
         c.setOpacity(1);
         c.clip = scaleRect(clip, c.scale);
         c.recorder = p.rec;
+        c.hash_shift = p.shift;
+        c.fixed_clip = if (p.fixed_clip) |f| scaleRect(f, c.scale) else null;
         c.fillRect(r, stripe_colors[1]);
         const half = stripe_period / 2;
         var x = @floor((r.x - r.h) / stripe_period) * stripe_period;

@@ -11,6 +11,14 @@
 //! in turn, so a buffer last drawn `age` frames ago misses the damage of
 //! the frames since: `repaint` gives that, from a short history, and
 //! everything outside it still holds the right picture.
+//!
+//! A scroll view with a background of its own may scroll by moving what a
+//! buffer holds of it (`scrollCopy`), so that only what scrolled into view
+//! and what changed is drawn (`copyPlan`). Its content is fingerprinted
+//! as if it were not scrolled (each node's `shift`), so what only moved
+//! with it is not damaged; what is drawn over the scroll view after its
+//! content (its bar, what is above it) is drawn again where it is, and
+//! where the move took what it drew before.
 
 const std = @import("std");
 const gfx = @import("gfx");
@@ -94,14 +102,61 @@ pub const Region = struct {
     }
 };
 
+/// Pixels moved within a frame, for what scrolled: those in `area` (a
+/// scroll view's, in window pixels), by `d`.
+pub const Copy = struct {
+    area: Rect,
+    d: [2]f32,
+};
+
+/// Where a node is painted, for a frame that moves pixels (see
+/// `Tracker.scrollCopy`).
+pub const Layer = enum {
+    /// Before the content of the scroll view that moved, or not over it.
+    before,
+    /// In its content: moved with it.
+    content,
+    /// After its content: drawn over it, so not moved.
+    after,
+};
+
+/// A frame's damage, kept for buffers that missed it.
+pub const Past = struct {
+    /// What changed on the screen.
+    plain: Region = .{},
+    /// What a buffer whose pixels were moved by `copy` must draw (`plain`
+    /// if none).
+    copied: Region = .{},
+    copy: ?Copy = null,
+};
+
+/// What a buffer last drawn some frames ago may do instead of drawing
+/// `Tracker.repaint`: move what is in `area` by `d`, and draw `region`.
+pub const CopyPlan = struct {
+    area: Rect,
+    d: [2]f32,
+    region: Region,
+};
+
 pub const Tracker = struct {
     /// Frames of damage kept, for buffers this old.
     pub const history_len = 4;
 
     /// This frame's damage.
     frame: Region = .{},
+    /// This frame's damage for a buffer whose pixels `copy` moved (`frame`
+    /// until then).
+    copied: Region = .{},
+    /// The pixels this frame moves, for a scroll view that scrolled.
+    copy: ?Copy = null,
+    /// The scroll view `copy` is for, and how far its content's shift
+    /// changed (logical pixels).
+    copy_node: ?*const Node = null,
+    copy_shift: [2]f32 = .{ 0, 0 },
+    /// Where what is being painted is, with `copy`.
+    layer: Layer = .before,
     /// The damage of the frames before, most recent first.
-    history: [history_len]Region = @splat(.{}),
+    history: [history_len]Past = @splat(.{}),
     /// How many entries of `history` are known.
     known: usize = 0,
     size: [2]f32 = .{ 0, 0 },
@@ -118,11 +173,15 @@ pub const Tracker = struct {
     /// frame that has damage must be shown.
     pub fn begin(t: *Tracker, frame_no: u64, width: u32, height: u32) void {
         if (t.frame_no != 0 and !t.frame.isEmpty()) {
-            std.mem.copyBackwards(Region, t.history[1..], t.history[0 .. history_len - 1]);
-            t.history[0] = t.frame;
+            std.mem.copyBackwards(Past, t.history[1..], t.history[0 .. history_len - 1]);
+            t.history[0] = .{ .plain = t.frame, .copied = if (t.copy != null) t.copied else t.frame, .copy = t.copy };
             t.known = @min(t.known + 1, history_len);
         }
         t.frame = .{};
+        t.copied = .{};
+        t.copy = null;
+        t.copy_node = null;
+        t.layer = .before;
         t.frame_no = frame_no;
         t.resize(width, height);
     }
@@ -141,37 +200,144 @@ pub const Tracker = struct {
     /// (e.g. when the window's size or surface clear colour changes).
     pub fn invalidate(t: *Tracker) void {
         t.frame.add(t.window());
+        t.copied.add(t.window());
         t.known = 0;
     }
 
+    /// Damages `area`, for every buffer.
     pub fn add(t: *Tracker, area: ?Rect) void {
+        t.addPlain(area);
+        t.addCopied(area);
+    }
+
+    fn addPlain(t: *Tracker, area: ?Rect) void {
         const a = area orelse return;
         if (a.intersect(t.window())) |c| t.frame.add(c);
     }
 
-    /// A node has been painted, drawing what `rec` noted.
-    pub fn painted(t: *Tracker, n: *Node, rec: *const gfx.Record) void {
+    fn addCopied(t: *Tracker, area: ?Rect) void {
+        const a = area orelse return;
+        if (a.intersect(t.window())) |c| t.copied.add(c);
+    }
+
+    /// Damages, for a buffer whose pixels `copy` moved, where what was in
+    /// `area` before is now: moved, if it was in the copy's area.
+    fn addMoved(t: *Tracker, area: ?Rect) void {
+        const a = area orelse return;
+        const c = t.copy orelse return t.addCopied(a);
+        var outside: [4]Rect = undefined;
+        for (minus(a, c.area, &outside)) |o| t.addCopied(o);
+        t.addMovedInside(a);
+    }
+
+    /// `addMoved`, of only what was in the copy's area.
+    fn addMovedInside(t: *Tracker, area: ?Rect) void {
+        const a = area orelse return;
+        const c = t.copy orelse return;
+        const in = a.intersect(c.area) orelse return;
+        t.addCopied((Rect{ .x = in.x + c.d[0], .y = in.y + c.d[1], .w = in.w, .h = in.h }).intersect(c.area));
+    }
+
+    /// The scroll view `n` (painted with no transform, its content filling
+    /// `area`, in window pixels, with an opaque background under it)
+    /// scrolled: its content's shift changed by `shift` (logical pixels),
+    /// moving it `d` on the screen (whole pixels). The pixels in `area` are
+    /// moved with it (only one scroll view's, in a frame), so only what
+    /// scrolled into view is damaged, and what changed. False if it is not.
+    pub fn scrollCopy(t: *Tracker, n: *const Node, area: Rect, shift: [2]f32, d: [2]f32) bool {
+        if (t.copy != null) return false;
+        const in = area.intersect(t.window()) orelse return false;
+        if (!(in.w > 0 and in.h > 0) or (d[0] == 0 and d[1] == 0)) return false;
+        // What was damaged so far is damaged as it is (before the scroll
+        // view, it is under it).
+        t.copied = t.frame;
+        t.copy = .{ .area = in, .d = d };
+        t.copy_node = n;
+        t.copy_shift = shift;
+        // What scrolled into view.
+        t.addExposed(in, d);
+        return true;
+    }
+
+    fn addExposed(t: *Tracker, area: Rect, d: [2]f32) void {
+        var out: [4]Rect = undefined;
+        for (minus(area, .{ .x = area.x + d[0], .y = area.y + d[1], .w = area.w, .h = area.h }, &out)) |r| t.copied.add(r);
+    }
+
+    /// A node has been painted (in `slot`: its `paint`, or `paint_over`),
+    /// drawing what `rec` noted, with its content's fingerprint unshifted
+    /// by `shift` (see `gfx.Canvas.hash_shift`).
+    pub fn painted(t: *Tracker, slot: *Painted, rec: *const gfx.Record, shift: [2]f32) void {
         const hash = rec.final();
-        const same = n.paint.valid and n.paint.hash == hash and std.meta.eql(n.paint.bounds, rec.bounds);
+        const old = slot.*;
+        const same = old.valid and old.hash == hash and std.meta.eql(old.bounds, rec.bounds) and std.meta.eql(old.shift, shift);
+        slot.* = .{ .valid = true, .hash = hash, .bounds = rec.bounds, .frame = t.frame_no, .shift = shift };
         if (!same) {
-            if (n.paint.valid) t.add(n.paint.bounds);
-            t.add(rec.bounds);
+            if (old.valid) t.addPlain(old.bounds);
+            t.addPlain(rec.bounds);
         }
-        n.paint = .{ .valid = true, .hash = hash, .bounds = rec.bounds, .frame = t.frame_no };
+        if (t.copy == null or old.frame == t.frame_no) {
+            // As it is (and painted again in the same frame: as it was the
+            // first time).
+            if (!same) {
+                if (old.valid) t.addCopied(old.bounds);
+                t.addCopied(rec.bounds);
+            }
+            return;
+        }
+        switch (t.layer) {
+            .before => if (!same) {
+                if (old.valid) t.addCopied(old.bounds);
+                t.addCopied(rec.bounds);
+            },
+            .content => {
+                const moved_with = old.valid and old.hash == hash and
+                    shift[0] - old.shift[0] == t.copy_shift[0] and shift[1] - old.shift[1] == t.copy_shift[1];
+                if (!moved_with) {
+                    if (old.valid) t.addMoved(old.bounds);
+                    t.addCopied(rec.bounds);
+                }
+            },
+            .after => {
+                // Drawn again over what moved under it, and where the move
+                // took what it drew.
+                if (old.valid) {
+                    if (same) t.addMovedInside(old.bounds) else {
+                        t.addMoved(old.bounds);
+                        t.addCopied(old.bounds);
+                    }
+                }
+                if (same) {
+                    if (rec.bounds) |b| t.addCopied(b.intersect(t.copy.?.area));
+                } else t.addCopied(rec.bounds);
+            },
+        }
     }
 
     /// Damages where nodes were painted last frame and not this one.
     pub fn sweep(t: *Tracker, n: *Node) void {
         if (n.paint.valid and n.paint.frame != t.frame_no) {
-            t.add(n.paint.bounds);
+            t.gone(n.paint.bounds);
             n.paint.valid = false;
+        }
+        if (n.paint_over.valid and n.paint_over.frame != t.frame_no) {
+            t.gone(n.paint_over.bounds);
+            n.paint_over.valid = false;
         }
         for (n.children.items) |ch| t.sweep(ch);
     }
 
     /// A node is being freed: where it was painted is damaged.
     pub fn removed(t: *Tracker, n: *const Node) void {
-        if (n.paint.valid) t.add(n.paint.bounds);
+        if (n.paint.valid) t.gone(n.paint.bounds);
+        if (n.paint_over.valid) t.gone(n.paint_over.bounds);
+    }
+
+    /// Where something was painted, and is not now: there, and where a
+    /// copy took it.
+    fn gone(t: *Tracker, bounds: ?Rect) void {
+        t.add(bounds);
+        t.addMoved(bounds);
     }
 
     /// What must be drawn in a buffer last drawn `age` frames ago (1: the
@@ -184,10 +350,81 @@ pub const Tracker = struct {
             r.add(t.window());
             return r;
         }
-        for (t.history[0 .. age - 1]) |*h| r.addRegion(h);
+        for (t.history[0 .. age - 1]) |*h| r.addRegion(&h.plain);
         return r;
     }
+
+    /// What a buffer last drawn `age` frames ago may do instead of drawing
+    /// `repaint(age)`: move the pixels of the scroll view that scrolled
+    /// since (by as far as it did, in all), and draw less. Null if no
+    /// scroll view's pixels may be moved (or those of more than one would
+    /// be).
+    pub fn copyPlan(t: *const Tracker, age: u32) ?CopyPlan {
+        if (age == 0 or age - 1 > t.known) return null;
+        // The frames it missed, oldest first, ending with this one.
+        var frames: [history_len + 1]Past = undefined;
+        const count = age;
+        for (0..count - 1) |i| frames[i] = t.history[count - 2 - i];
+        frames[count - 1] = .{ .plain = t.frame, .copied = if (t.copy != null) t.copied else t.frame, .copy = t.copy };
+        var area: ?Rect = null;
+        for (frames[0..count]) |f| if (f.copy) |c| {
+            if (area) |a| if (!std.meta.eql(a, c.area)) return null;
+            area = c.area;
+        };
+        const in = area orelse return null;
+        // What each frame damaged, moved on by the copies after it.
+        var region: Region = .{};
+        var total: [2]f32 = .{ 0, 0 };
+        for (frames[0..count]) |f| {
+            if (f.copy) |c| {
+                region = moveWithin(&region, in, c.d);
+                total = .{ total[0] + c.d[0], total[1] + c.d[1] };
+            }
+            region.addRegion(&f.copied);
+        }
+        // And what moved into view in all.
+        var exposed: [4]Rect = undefined;
+        for (minus(in, .{ .x = in.x + total[0], .y = in.y + total[1], .w = in.w, .h = in.h }, &exposed)) |r| region.add(r);
+        return .{ .area = in, .d = total, .region = region };
+    }
 };
+
+/// `region`, with what is in `area` moved by `d` (within it: what moves
+/// out goes).
+fn moveWithin(region: *const Region, area: Rect, d: [2]f32) Region {
+    var out: Region = .{};
+    for (region.slice()) |q| {
+        var outside: [4]Rect = undefined;
+        for (minus(q, area, &outside)) |o| out.add(o);
+        if (q.intersect(area)) |in| if ((Rect{ .x = in.x + d[0], .y = in.y + d[1], .w = in.w, .h = in.h }).intersect(area)) |m| out.add(m);
+    }
+    return out;
+}
+
+/// `a` less `b`: up to four rectangles, in `out`.
+fn minus(a: Rect, b: Rect, out: *[4]Rect) []const Rect {
+    const i = a.intersect(b) orelse {
+        out[0] = a;
+        return out[0..1];
+    };
+    if (!(i.w > 0 and i.h > 0)) {
+        out[0] = a;
+        return out[0..1];
+    }
+    var len: usize = 0;
+    // Above and below it, across all of `a`; then beside it.
+    const pieces = [4]Rect{
+        .{ .x = a.x, .y = a.y, .w = a.w, .h = i.y - a.y },
+        .{ .x = a.x, .y = i.y + i.h, .w = a.w, .h = a.y + a.h - (i.y + i.h) },
+        .{ .x = a.x, .y = i.y, .w = i.x - a.x, .h = i.h },
+        .{ .x = i.x + i.w, .y = i.y, .w = a.x + a.w - (i.x + i.w), .h = i.h },
+    };
+    for (pieces) |r| if (r.w > 0 and r.h > 0) {
+        out[len] = r;
+        len += 1;
+    };
+    return out[0..len];
+}
 
 /// What a node drew last time it was painted.
 pub const Painted = struct {
@@ -195,6 +432,8 @@ pub const Painted = struct {
     hash: u64 = 0,
     bounds: ?Rect = null,
     frame: u64 = 0,
+    /// How far its fingerprint was unshifted (see `gfx.Canvas.hash_shift`).
+    shift: [2]f32 = .{ 0, 0 },
 };
 
 const testing = std.testing;
