@@ -4810,3 +4810,53 @@ test "a scroll view with a background that scrolls damages only what scrolled in
     try testing.expect(!u.changed());
     try testing.expect(u.damage.copy == null);
 }
+
+test "a tooltip added under the pointer shows without the pointer moving again" {
+    const u = try ui.WindowUi.createDefault(testing.allocator, testing.io);
+    defer u.destroy();
+    u.attachRenderer(u.shared.software_renderer.renderer(), false);
+
+    // A widget that, like a drawing with parts to name, adds a tooltip over itself when the
+    // pointer moves over it.
+    const Hint = struct {
+        shown: *bool,
+        child: ?Widget = null,
+
+        pub fn layout(self: *const @This(), n: *Node, c: ui.Constraints) ui.Size {
+            _ = self;
+            const size = c.constrain(.{ .w = 100, .h = 40 });
+            if (n.childCount() > 0) _ = n.child(0).layout(.tight(size));
+            return size;
+        }
+        pub fn minSize(_: *const @This(), _: *Node, c: ui.Constraints) ui.Size {
+            return c.constrain(.{ .w = 100, .h = 40 });
+        }
+        pub fn paint(_: *const @This(), _: *Node, _: *ui.Painter) void {}
+        pub fn event(self: *const @This(), n: *Node, e: ui.Event) bool {
+            if (e == .motion and !self.shown.*) {
+                self.shown.* = true;
+                n.ui.needs_frame = true;
+            }
+            return false;
+        }
+    };
+    const HintRoot = struct {
+        shown: *bool,
+        pub fn build(self: *const @This(), cx: *Context) Widget {
+            return cx.make(ui.Align{ .alignment = .top_left, .child = cx.make(Hint{
+                .shown = self.shown,
+                .child = if (self.shown.*) cx.make(ui.Tooltip{ .text = "Hint", .child = cx.make(ui.SizedBox{}) }) else null,
+            }) });
+        }
+    };
+    var shown = false;
+    u.frame(400, 300, 0, HintRoot{ .shown = &shown });
+    u.pointerMotion(.{ 20, 20 });
+    try testing.expect(shown);
+    // The frames the window draws: while the UI wants them.
+    var frames: usize = 0;
+    while (u.needs_frame and frames < 8) : (frames += 1) u.frame(400, 300, 0, HintRoot{ .shown = &shown });
+    try testing.expect(u.tooltip_root != null);
+    try testing.expectEqualStrings("Hint", find(u.tooltip_root.?, ui.Text).?.widget.as(ui.Text).?.text);
+    try testing.expect(!u.needs_frame);
+}

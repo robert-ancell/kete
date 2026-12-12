@@ -549,6 +549,8 @@ pub const WindowUi = struct {
     drag_scratch: std.ArrayList(*Node) = .empty,
     /// The node of the tooltip shown, if any.
     tooltip_root: ?*Node = null,
+    /// The `Tooltip` whose tip `tooltip_root` shows.
+    tooltip_for: ?*Node = null,
     /// A touch held down on a widget, which becomes a long press
     /// (`Event.context`) if it stays there.
     hold: ?struct { node: *Node, pos: Point, since: ?u64 = null } = null,
@@ -996,6 +998,10 @@ pub const WindowUi = struct {
         if (m) |n| ui.damage.sweep(n);
         if (tt) |n| ui.damage.sweep(n);
         if (ui.pointer) |p| ui.updateHover(p);
+        // What the pointer is over is found after the frame is laid out, and so after its tip is
+        // picked: a `Tooltip` new under the pointer (or one gone from under it) shows (or goes)
+        // in the next frame.
+        if (ui.hoveredTooltip() != ui.tooltip_for) ui.needs_frame = true;
         if (ui.win) |win| {
             ui.syncCursor(win);
             ui.syncTextInput(win);
@@ -1157,31 +1163,40 @@ pub const WindowUi = struct {
         return n;
     }
 
+    /// The `Tooltip` under the pointer whose tip shows, if any.
+    fn hoveredTooltip(ui: *const WindowUi) ?*Node {
+        if (ui.menu != null or ui.drag != null) return null;
+        for (ui.hovered.items) |target| {
+            if (target.laid_out != ui.frame_no) continue;
+            const tt = target.widget.as(tooltip_mod.Tooltip) orelse continue;
+            if (tt.text.len == 0) continue;
+            return target;
+        }
+        return null;
+    }
+
     fn buildTooltip(ui: *WindowUi, window: Size) ?*Node {
         ui.wanted_tooltip = null;
-        if (ui.menu == null and ui.drag == null) {
-            for (ui.hovered.items) |target| {
-                if (target.laid_out != ui.frame_no) continue;
-                const tt = target.widget.as(tooltip_mod.Tooltip) orelse continue;
-                if (tt.text.len == 0) continue;
-                var cx: Context = .{ .ui = ui, .arena = ui.arena() };
-                const w = cx.make(tooltip_mod.Bubble{ .text = tt.text });
-                if (ui.tooltip_root == null) ui.tooltip_root = Node.create(ui, w);
-                const n = ui.tooltip_root orelse return null;
-                n.theme_ptr = target.theme_ptr;
-                n.build(w);
-                const size = n.layout(.{ .max_w = window.w, .max_h = window.h });
-                const at = target.position();
-                n.offset = tooltip_mod.place(window, .{ .x = at[0], .y = at[1], .w = target.size.w, .h = target.size.h }, size);
-                if (ui.usesPopups()) ui.wanted_tooltip = .{
-                    .kind = .tooltip,
-                    .anchor = .{ @intFromFloat(@round(at[0])), @intFromFloat(@round(at[1])), @intFromFloat(@round(target.size.w)), @intFromFloat(@round(target.size.h)) },
-                    .size = popupSize(size),
-                    .side = .above,
-                    .gap = tooltip_mod.gap,
-                };
-                return n;
-            }
+        ui.tooltip_for = ui.hoveredTooltip();
+        if (ui.tooltip_for) |target| {
+            const tt = target.widget.as(tooltip_mod.Tooltip).?;
+            var cx: Context = .{ .ui = ui, .arena = ui.arena() };
+            const w = cx.make(tooltip_mod.Bubble{ .text = tt.text });
+            if (ui.tooltip_root == null) ui.tooltip_root = Node.create(ui, w);
+            const n = ui.tooltip_root orelse return null;
+            n.theme_ptr = target.theme_ptr;
+            n.build(w);
+            const size = n.layout(.{ .max_w = window.w, .max_h = window.h });
+            const at = target.position();
+            n.offset = tooltip_mod.place(window, .{ .x = at[0], .y = at[1], .w = target.size.w, .h = target.size.h }, size);
+            if (ui.usesPopups()) ui.wanted_tooltip = .{
+                .kind = .tooltip,
+                .anchor = .{ @intFromFloat(@round(at[0])), @intFromFloat(@round(at[1])), @intFromFloat(@round(target.size.w)), @intFromFloat(@round(target.size.h)) },
+                .size = popupSize(size),
+                .side = .above,
+                .gap = tooltip_mod.gap,
+            };
+            return n;
         }
         if (ui.tooltip_root) |n| n.destroy();
         ui.tooltip_root = null;
