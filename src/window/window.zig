@@ -634,6 +634,7 @@ pub const Window = struct {
         scale: *const fn (ptr: *anyopaque) u32,
         takeCloseRequest: *const fn (ptr: *anyopaque) bool,
         isSuspended: *const fn (ptr: *anyopaque) bool,
+        isActive: *const fn (ptr: *anyopaque) bool,
         isMaximized: *const fn (ptr: *anyopaque) bool,
         isFullscreen: *const fn (ptr: *anyopaque) bool,
         isTiled: *const fn (ptr: *anyopaque) bool,
@@ -703,6 +704,7 @@ pub const Window = struct {
         .{ "scale", "getScale" },
         .{ "close_requested", "takeCloseRequest" },
         .{ "suspended", "isSuspended" },
+        .{ "active", "isActive" },
         .{ "maximized", "isMaximized" },
         .{ "fullscreen", "isFullscreen" },
         .{ "tiled", "isTiled" },
@@ -798,6 +800,10 @@ pub const Window = struct {
             fn isSuspendedFn(p: *anyopaque) bool {
                 if (@hasDecl(T, "isSuspended")) return self(p).isSuspended();
                 return false;
+            }
+            fn isActiveFn(p: *anyopaque) bool {
+                if (@hasDecl(T, "isActive")) return self(p).isActive();
+                return true;
             }
             fn isMaximizedFn(p: *anyopaque) bool {
                 if (@hasDecl(T, "isMaximized")) return self(p).isMaximized();
@@ -978,6 +984,7 @@ pub const Window = struct {
                 .scale = scaleFn,
                 .takeCloseRequest = takeCloseRequestFn,
                 .isSuspended = isSuspendedFn,
+                .isActive = isActiveFn,
                 .isMaximized = isMaximizedFn,
                 .isFullscreen = isFullscreenFn,
                 .isTiled = isTiledFn,
@@ -1108,6 +1115,13 @@ pub const Window = struct {
     /// would be wasted.
     pub fn isSuspended(w: Window) bool {
         return w.vtable.isSuspended(w.ptr);
+    }
+    /// Whether it is the window the user is using: it has the keyboard
+    /// (true if the backend cannot tell). Input read apart from the
+    /// window system, a games controller's (`Gamepads`), is for it only
+    /// then.
+    pub fn isActive(w: Window) bool {
+        return w.vtable.isActive(w.ptr);
     }
     /// Whether the window fills the screen (see `setMaximized`).
     pub fn isMaximized(w: Window) bool {
@@ -1657,6 +1671,9 @@ pub const Redraw = struct {
 };
 
 pub const sys = @import("sys.zig");
+/// Games controllers (`Gamepads`), read as the W3C's standard gamepad.
+pub const gamepad = @import("gamepad.zig");
+pub const Gamepads = gamepad.Gamepads;
 
 /// The keyboard layout in use: its name ("English (UK)") and XKB code
 /// ("gb"), from the keymap the compositor gave.
@@ -1807,6 +1824,7 @@ test {
     _ = present;
     _ = sys;
     _ = evdev;
+    _ = gamepad;
     _ = @import("win32_keys.zig");
     _ = positioner_mod;
     switch (@import("builtin").os.tag) {

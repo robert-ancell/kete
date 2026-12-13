@@ -1643,6 +1643,11 @@ pub const WaylandWindow = struct {
         return w.suspended;
     }
 
+    /// Whether it has the keyboard (with no keyboard, whether it is shown).
+    pub fn isActive(w: *const WaylandWindow) bool {
+        return w.keyboard_focused orelse !w.suspended;
+    }
+
     /// Filling the screen (see `setMaximized`).
     pub fn isMaximized(w: *const WaylandWindow) bool {
         return w.maximized;

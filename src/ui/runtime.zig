@@ -2012,6 +2012,42 @@ pub const WindowUi = struct {
         }
     }
 
+    /// A games controller's button went down or up (`window.Gamepads`):
+    /// up and down on its D-pad move the focus (through a menu, too); left
+    /// and right are the arrow keys for what has the focus (a slider's, a
+    /// text field's) and otherwise move it too. A presses what has the
+    /// focus (as Enter does), and B is Escape (a menu or dialog goes).
+    pub fn gamepadButton(ui: *WindowUi, b: window_mod.gamepad.Button, pressed: bool) void {
+        const k: widget.KeyboardKey = switch (b) {
+            .up => .up,
+            .down => .down,
+            .left => .left,
+            .right => .right,
+            .a => .enter,
+            .b => .escape,
+            else => return,
+        };
+        switch (k) {
+            .up, .down => if (ui.menu != null) {
+                ui.key(.{ .key = k, .pressed = pressed });
+            } else if (pressed) {
+                _ = focus_mod.move(ui, k == .down);
+            },
+            .left, .right => {
+                if (ui.menu != null) return;
+                const e: widget.Event.Key = .{ .key = k, .pressed = pressed };
+                const modal_scope = focus_mod.scope(ui);
+                var at = ui.focused;
+                while (at) |n| : (at = n.parent) {
+                    if (modal_scope) |sc| if (!focus_mod.within(n, sc)) break;
+                    if (send(n, .{ .key = e })) return;
+                }
+                if (pressed) _ = focus_mod.move(ui, k == .right);
+            },
+            else => ui.key(.{ .key = k, .pressed = pressed }),
+        }
+    }
+
     // --- kete's input method -------------------------------------------------------
 
     /// Offers `k` to kete's input method, if what has the focus takes text
@@ -2330,6 +2366,12 @@ pub const App = struct {
     stepping: bool = false,
     /// Each frame's timings written to stderr (`KETE_TRACE=1`).
     trace: bool = false,
+    /// The games controllers, which work the active window's UI (unless
+    /// `Options.gamepads` is false).
+    gamepads: ?window_mod.Gamepads = null,
+    /// The D-pad direction each controller's left stick is held in (it
+    /// moves the focus as the D-pad does).
+    stick_held: [window_mod.gamepad.max_pads]?window_mod.gamepad.Button = @splat(null),
 
     /// What is done when the system asks the app to quit (macOS's Quit,
     /// ⌘Q): nothing, `quit`, or a callback.
@@ -2406,6 +2448,10 @@ pub const App = struct {
         accessibility: ?accessibility.Sink = null,
         on_quit_request: OnQuitRequest = .ignore,
         on_last_window_closed: OnLastWindowClosed = .ignore,
+        /// Whether games controllers move the focus and press what has it
+        /// in the active window (`WindowUi.gamepadButton`). An app that
+        /// reads them itself (a game) says false.
+        gamepads: bool = true,
     };
 
     /// How a window opened by `openWindow` starts out.
@@ -2481,6 +2527,10 @@ pub const App = struct {
             .on_last_window_closed = options.on_last_window_closed,
             .trace = envIs(environ, "KETE_TRACE", "1"),
         };
+        if (options.gamepads) {
+            a.gamepads = @as(window_mod.Gamepads, undefined);
+            a.gamepads.?.init(display);
+        }
         return a;
     }
 
@@ -2511,6 +2561,7 @@ pub const App = struct {
         if (a.watching_images) if (a.shared.images.waitSource()) |src| a.display.watch(src, false);
         if (a.watching_wake) if (a.shared.wakeSource()) |src| a.display.watch(src, false);
         if (a.watching_a11y) if (a.shared.a11y) |x| if (x.source()) |src| a.display.watch(src, false);
+        if (a.gamepads) |*g| g.deinit();
         a.shared.destroy();
         if (a.owns_display) a.display.close();
         a.gpa.destroy(a);
@@ -2771,9 +2822,59 @@ pub const App = struct {
             if (w.ui.reactions != before) any = true;
             if (w.closed) w.release();
         }
+        if (a.gamepads) |*g| if (a.takeGamepads(g)) {
+            any = true;
+        };
         if (any) for (a.windows.items) |w| {
             if (!w.closed) w.dirty = true;
         };
+    }
+
+    /// Hands the controllers' buttons (and the left stick, as the D-pad) to
+    /// the active window's UI; true if a widget reacted.
+    fn takeGamepads(a: *App, g: *window_mod.Gamepads) bool {
+        const events = g.takeEvents();
+        if (events.len == 0) return false;
+        const w = for (a.windows.items) |w| {
+            if (!w.closed and w.win.isActive()) break w;
+        } else return false;
+        const before = w.ui.reactions;
+        w.busy = true;
+        for (events) |e| switch (e) {
+            .button => |b| w.ui.gamepadButton(b.button, b.pressed),
+            .axis => |ax| if (ax.pad < a.stick_held.len) {
+                const held = &a.stick_held[ax.pad];
+                const now = stickHeld(held.*, ax.axis, ax.value);
+                if (now == held.*) continue;
+                if (held.*) |old| w.ui.gamepadButton(old, false);
+                held.* = now;
+                if (now) |new| w.ui.gamepadButton(new, true);
+            },
+            .removed => |pad| if (pad < a.stick_held.len) {
+                a.stick_held[pad] = null;
+            },
+            else => {},
+        };
+        w.busy = false;
+        w.ui.needs_frame = true;
+        if (w.closed) w.release();
+        return w.ui.reactions != before;
+    }
+
+    /// The D-pad direction a left stick is held in after it moved (from
+    /// `held`): pushed past half way it is held, and let go under a third.
+    fn stickHeld(held: ?window_mod.gamepad.Button, axis: window_mod.gamepad.Axis, value: f32) ?window_mod.gamepad.Button {
+        switch (axis) {
+            .left_x => if (value <= -0.5) return .left else if (value >= 0.5) return .right,
+            .left_y => if (value <= -0.5) return .up else if (value >= 0.5) return .down,
+            else => return held,
+        }
+        const h = held orelse return null;
+        const along = switch (h) {
+            .left, .right => axis == .left_x,
+            else => axis == .left_y,
+        };
+        return if (along and @abs(value) < 1.0 / 3.0) null else h;
     }
 
     /// One of the app's windows (see `openWindow`), and its UI, which draws

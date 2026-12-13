@@ -2966,6 +2966,53 @@ const FocusApp = struct {
     }
 };
 
+fn pressButton(u: *ui.WindowUi, root: anytype, button: window.gamepad.Button) void {
+    u.gamepadButton(button, true);
+    u.gamepadButton(button, false);
+    u.frame(400, 600, 0, root);
+}
+
+test "a games controller moves the focus, and presses what has it" {
+    const fira = try font.Font.init(fira_data);
+    const u = try ui.WindowUi.create(testing.allocator, testing.io, &fira);
+    defer u.destroy();
+    var pressed: u32 = 0;
+    var checked = false;
+    var level: f32 = 3;
+    var choice: u8 = 1;
+    var doc = try ui.TextDocument.init(testing.allocator, "");
+    defer doc.deinit();
+    const app: FocusApp = .{ .pressed = &pressed, .checked = &checked, .level = &level, .choice = &choice, .doc = &doc };
+    u.frame(400, 600, 0, app);
+    // Down to the first, and A presses it.
+    pressButton(u, app, .down);
+    try testing.expect(focusedIn(u, ui.FilledButton));
+    try testing.expect(u.focus_visible);
+    pressButton(u, app, .a);
+    try testing.expectEqual(1, pressed);
+    // Right with nothing taking it moves on; up and down pass a slider
+    // (which takes left and right).
+    pressButton(u, app, .right);
+    try testing.expect(focusedIn(u, ui.TextField));
+    pressButton(u, app, .down);
+    pressButton(u, app, .down);
+    try testing.expect(focusedIn(u, ui.Slider));
+    pressButton(u, app, .right);
+    try testing.expectEqual(4, level);
+    try testing.expect(focusedIn(u, ui.Slider));
+    pressButton(u, app, .down);
+    try testing.expect(focusedIn(u, ui.RadioRow(u8)));
+    pressButton(u, app, .down);
+    pressButton(u, app, .a);
+    try testing.expectEqual(2, choice);
+    pressButton(u, app, .up);
+    pressButton(u, app, .up);
+    try testing.expect(focusedIn(u, ui.Slider));
+    // Other buttons do nothing here.
+    pressButton(u, app, .start);
+    try testing.expect(focusedIn(u, ui.Slider));
+}
+
 fn pressKey(u: *ui.WindowUi, root: anytype, key: ui.KeyboardKey, mods: struct { shift: bool = false, ctrl: bool = false }) void {
     u.key(.{ .key = key, .pressed = true, .shift = mods.shift, .ctrl = mods.ctrl });
     u.key(.{ .key = key, .pressed = false, .shift = mods.shift, .ctrl = mods.ctrl });
