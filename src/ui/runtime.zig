@@ -2017,6 +2017,30 @@ pub const WindowUi = struct {
     /// and right are the arrow keys for what has the focus (a slider's, a
     /// text field's) and otherwise move it too. A presses what has the
     /// focus (as Enter does), and B is Escape (a menu or dialog goes).
+    /// MIDI played (see `MidiHandler`): to what has the keyboard, then what
+    /// that is in, then the window's `MidiHandler`s (in the dialog in
+    /// front, if one is open), until one takes it. Whether one did.
+    pub fn midi(ui: *WindowUi, m: widget.MidiMessage) bool {
+        if (ui.menu != null) return false;
+        const modal_scope = focus_mod.scope(ui);
+        var at = ui.focused;
+        while (at) |n| : (at = n.parent) {
+            if (modal_scope) |s| if (!focus_mod.within(n, s)) break;
+            if (send(n, .{ .midi = m })) return true;
+        }
+        const r = modal_scope orelse ui.root orelse return false;
+        return sendToMidiHandlers(r, m);
+    }
+
+    fn sendToMidiHandlers(n: *Node, m: widget.MidiMessage) bool {
+        var i = n.children.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (sendToMidiHandlers(n.children.items[i], m)) return true;
+        }
+        return n.widget.is(@import("midi_handler.zig").MidiHandler) and send(n, .{ .midi = m });
+    }
+
     pub fn gamepadButton(ui: *WindowUi, b: window_mod.gamepad.Button, pressed: bool) void {
         const k: widget.KeyboardKey = switch (b) {
             .up => .up,
@@ -2372,6 +2396,9 @@ pub const App = struct {
     /// The D-pad direction each controller's left stick is held in (it
     /// moves the focus as the D-pad does).
     stick_held: [window_mod.gamepad.max_pads]?window_mod.gamepad.Button = @splat(null),
+    /// The MIDI instruments and controllers, played to the active window
+    /// (with `Options.midi`).
+    midi: ?window_mod.Midi = null,
 
     /// What is done when the system asks the app to quit (macOS's Quit,
     /// ⌘Q): nothing, `quit`, or a callback.
@@ -2452,6 +2479,10 @@ pub const App = struct {
         /// in the active window (`WindowUi.gamepadButton`). An app that
         /// reads them itself (a game) says false.
         gamepads: bool = true,
+        /// Whether MIDI instruments and controllers are read, their
+        /// messages given to the active window (`Event.midi`, and
+        /// `MidiHandler`).
+        midi: bool = false,
     };
 
     /// How a window opened by `openWindow` starts out.
@@ -2531,6 +2562,10 @@ pub const App = struct {
             a.gamepads = @as(window_mod.Gamepads, undefined);
             a.gamepads.?.init(display);
         }
+        if (options.midi) {
+            a.midi = @as(window_mod.Midi, undefined);
+            a.midi.?.init(display, options.app_id orelse "kete");
+        }
         return a;
     }
 
@@ -2562,6 +2597,7 @@ pub const App = struct {
         if (a.watching_wake) if (a.shared.wakeSource()) |src| a.display.watch(src, false);
         if (a.watching_a11y) if (a.shared.a11y) |x| if (x.source()) |src| a.display.watch(src, false);
         if (a.gamepads) |*g| g.deinit();
+        if (a.midi) |*m| m.deinit();
         a.shared.destroy();
         if (a.owns_display) a.display.close();
         a.gpa.destroy(a);
@@ -2825,9 +2861,29 @@ pub const App = struct {
         if (a.gamepads) |*g| if (a.takeGamepads(g)) {
             any = true;
         };
+        if (a.midi) |*m| if (a.takeMidi(m)) {
+            any = true;
+        };
         if (any) for (a.windows.items) |w| {
             if (!w.closed) w.dirty = true;
         };
+    }
+
+    /// Hands what was played to the active window's UI; true if a widget
+    /// took some.
+    fn takeMidi(a: *App, m: *window_mod.Midi) bool {
+        const messages = m.takeMessages();
+        if (messages.len == 0) return false;
+        const w = for (a.windows.items) |w| {
+            if (!w.closed and w.win.isActive()) break w;
+        } else return false;
+        w.busy = true;
+        var took = false;
+        for (messages) |msg| took = w.ui.midi(msg) or took;
+        w.busy = false;
+        if (took) w.ui.needs_frame = true;
+        if (w.closed) w.release();
+        return took;
     }
 
     /// Hands the controllers' buttons (and the left stick, as the D-pad) to

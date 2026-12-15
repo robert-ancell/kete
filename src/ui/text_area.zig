@@ -648,6 +648,7 @@ pub const TextArea = struct {
                 n.ui.needs_frame = true;
                 return true;
             },
+            .midi => return false,
             .context => |pos| {
                 n.ui.focus(n);
                 st.dragging = false;

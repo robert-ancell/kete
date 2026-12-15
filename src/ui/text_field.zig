@@ -651,6 +651,7 @@ pub const TextField = struct {
                 n.ui.needs_frame = true;
                 return true;
             },
+            .midi => return false,
             .context => |pos| {
                 if (self.inToggle(n, pos)) return false;
                 n.ui.focus(n);

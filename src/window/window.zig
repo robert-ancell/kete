@@ -1674,6 +1674,9 @@ pub const sys = @import("sys.zig");
 /// Games controllers (`Gamepads`), read as the W3C's standard gamepad.
 pub const gamepad = @import("gamepad.zig");
 pub const Gamepads = gamepad.Gamepads;
+/// MIDI instruments and controllers (`Midi`), read from the ALSA sequencer.
+pub const midi = @import("midi.zig");
+pub const Midi = midi.Midi;
 
 /// The keyboard layout in use: its name ("English (UK)") and XKB code
 /// ("gb"), from the keymap the compositor gave.
@@ -1825,6 +1828,7 @@ test {
     _ = sys;
     _ = evdev;
     _ = gamepad;
+    _ = midi;
     _ = @import("win32_keys.zig");
     _ = positioner_mod;
     switch (@import("builtin").os.tag) {

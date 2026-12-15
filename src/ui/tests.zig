@@ -4514,6 +4514,56 @@ test "a key handler gets the keys what is in it leaves, and with nothing focused
     try testing.expectEqual(@as(usize, 0), inner.log.items.len);
 }
 
+test "MIDI goes to what has the keyboard, then the window's MIDI handlers, the innermost first" {
+    const fira = try font.Font.init(fira_data);
+    const u = try ui.WindowUi.create(testing.allocator, testing.io, &fira);
+    defer u.destroy();
+    const Taker = struct {
+        /// Notes it takes (others it leaves).
+        takes_notes: bool,
+        heard: u32 = 0,
+        fn midi(t: *@This(), m: ui.MidiMessage) bool {
+            t.heard += 1;
+            return t.takes_notes and m == .note_on;
+        }
+    };
+    var outer: Taker = .{ .takes_notes = true };
+    var inner: Taker = .{ .takes_notes = false };
+
+    const App = struct {
+        outer: *Taker,
+        inner: *Taker,
+        pub fn build(self: *const @This(), cx: *Context) Widget {
+            return cx.make(ui.MidiHandler{ .on_midi = .of(self.outer, Taker.midi), .child = cx.make(ui.Column{
+                .fill = false,
+                .children = cx.makeAll(.{
+                    ui.TextField{ .initial = "hi" },
+                    ui.MidiHandler{ .on_midi = .of(self.inner, Taker.midi), .child = cx.make(ui.SizedBox{ .width = 10, .height = 10 }) },
+                }),
+            }) });
+        }
+    };
+    const root: App = .{ .outer = &outer, .inner = &inner };
+    u.frame(300, 200, 0, root);
+    const note: ui.MidiMessage = .{ .note_on = .{ .channel = 0, .note = 60, .velocity = 90 } };
+    const knob: ui.MidiMessage = .{ .control = .{ .channel = 0, .controller = 1, .value = 5 } };
+
+    // The inner handler first: it leaves the note to the outer one.
+    try testing.expect(u.midi(note));
+    try testing.expectEqual(1, inner.heard);
+    try testing.expectEqual(1, outer.heard);
+    // Taken by neither.
+    try testing.expect(!u.midi(knob));
+    try testing.expectEqual(2, outer.heard);
+
+    // With a field having the keyboard (which takes no MIDI), the handlers
+    // still hear it: the outer one, around the field, first.
+    u.focus(find(u.root.?, ui.TextField).?);
+    try testing.expect(u.midi(note));
+    try testing.expectEqual(3, outer.heard);
+    try testing.expectEqual(2, inner.heard);
+}
+
 test "a window's input handler takes the input it wants before the widgets" {
     const fira = try font.Font.init(fira_data);
     const u = try ui.WindowUi.create(testing.allocator, testing.io, &fira);

@@ -141,6 +141,10 @@ pub const Event = union(enum) {
     /// there, or the left held down there without moving. Returning true
     /// says it showed one (`WindowUi.openMenu`).
     context: Point,
+    /// A MIDI instrument or controller played (with `App.Options.midi`):
+    /// to what has the keyboard, then what that is in, then the window's
+    /// `MidiHandler`s, until one takes it.
+    midi: MidiMessage,
 
     pub const Key = struct {
         key: KeyboardKey,
@@ -166,6 +170,7 @@ pub const Event = union(enum) {
 
 /// The key in `Event.key`.
 pub const KeyboardKey = window_mod.KeyboardKey;
+pub const MidiMessage = window_mod.midi.Message;
 
 /// The pointer button in `Event.press` and `.release`.
 pub const PointerButton = window_mod.PointerButton;

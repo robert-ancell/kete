@@ -434,6 +434,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "canvas", .source = "examples/canvas_and_qr.zig", .desc = "Run the animated wave viewer and QR code generator example" },
         .{ .name = "fetch", .source = "examples/fetch.zig", .desc = "Run the example fetching over HTTP in the background on the app's std.Io" },
         .{ .name = "windows", .source = "examples/windows.zig", .desc = "Run the example with more than one window" },
+        .{ .name = "midi", .source = "examples/midi.zig", .desc = "Run the example showing what is played on MIDI instruments" },
         .{ .name = "custom-backend", .source = "examples/custom_backend.zig", .desc = "Run the example with a window backend of its own, saving custom_backend.png", .own_backend = true },
         .{ .name = "opengl", .source = "examples/opengl.zig", .desc = "Run the OpenGL 3D Platonic solid viewer example", .polyhedron_spv = polyhedron_gl_spv, .not_windows = true },
         .{ .name = "vulkan", .source = "examples/vulkan.zig", .desc = "Run the Vulkan 3D Platonic solid viewer example", .polyhedron_spv = polyhedron_vk_spv, .not_windows = true },
