@@ -42,6 +42,9 @@ const Event = widget.Event;
 pub const Item = struct {
     /// The text of the item.
     label: []const u8 = "",
+    /// A line under the label saying more of what it is, smaller and
+    /// dimmer (the item is taller for it).
+    description: []const u8 = "",
     /// What the item is.
     kind: Kind = .action,
     /// Whether a `checkbox` or `radio` item is checked.
@@ -91,12 +94,14 @@ pub const Item = struct {
     }
 
     fn height(it: Item) f32 {
-        return if (it.kind == .divider) divider_height else item_height;
+        return if (it.kind == .divider) divider_height else if (it.description.len > 0) described_item_height else item_height;
     }
 };
 
 pub const width = 220;
 pub const item_height = 44;
+/// The height of an item with a description under its label.
+pub const described_item_height = 60;
 /// The height of a divider: its line, with room above and below.
 pub const divider_height = 9;
 /// Space above and below the items.
@@ -119,6 +124,7 @@ pub fn cloneItems(a: std.mem.Allocator, items: []const Item) std.mem.Allocator.E
     const out = try a.dupe(Item, items);
     for (out) |*it| {
         it.label = try a.dupe(u8, it.label);
+        it.description = try a.dupe(u8, it.description);
         it.shortcut = try a.dupe(u8, it.shortcut);
         if (it.submenu.len > 0) it.submenu = try cloneItems(a, it.submenu);
     }
@@ -472,6 +478,7 @@ const MenuRow = struct {
                 else => .menuitem,
             },
             .label = it.label,
+            .description = it.description,
             .keyshortcuts = it.shortcut,
             .activate = if (self.opensSubmenu()) null else it.on_press,
             .disabled = !it.enabled,
@@ -568,7 +575,17 @@ const MenuRow = struct {
                 cx.make(SizedBox{ .width = 24, .height = 24 });
             count += 1;
         }
-        parts[count] = cx.make(Expanded{ .child = cx.make(Text{ .text = it.label, .style = .{ .size = t.label_size, .color = label_color }, .wrap = false, .ellipsis = true }) });
+        const label = cx.make(Text{ .text = it.label, .style = .{ .size = t.label_size, .color = label_color }, .wrap = false, .ellipsis = true });
+        parts[count] = cx.make(Expanded{ .child = if (it.description.len == 0) label else cx.make(Column{
+            .fill = false,
+            .main_axis_alignment = .center,
+            .cross_axis_alignment = .stretch,
+            .spacing = 2,
+            .children = cx.makeAll(.{
+                label,
+                Text{ .text = it.description, .style = .{ .size = t.label_size - 2, .color = hint_color }, .wrap = false, .ellipsis = true },
+            }),
+        }) });
         count += 1;
         if (!submenu and it.shortcut.len > 0) {
             parts[count] = cx.make(Text{ .text = it.shortcut, .style = .{ .size = t.label_size, .color = hint_color }, .wrap = false });
@@ -585,7 +602,7 @@ const MenuRow = struct {
             .interaction = &state.interaction,
             .focus_radius = 0,
             .child = cx.make(RoundedBox{ .color = if (chosen) t.secondary_container else null, .child = cx.make(RoundedBox{ .color = fill, .child = cx.make(SizedBox{
-                .height = item_height,
+                .height = it.height(),
                 .child = cx.make(Padding{ .padding = .symmetric(12, 0), .child = cx.make(Row{ .spacing = 12, .children = parts[0..count] }) }),
             }) }) }),
         });

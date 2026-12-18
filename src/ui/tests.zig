@@ -3388,6 +3388,42 @@ fn middleOf(n: *Node) ui.Point {
     return .{ at[0] + n.size.w / 2, at[1] + n.size.h / 2 };
 }
 
+test "a menu item's description is under its label, and makes the item taller" {
+    const u = try ui.WindowUi.createDefault(testing.allocator, testing.io);
+    defer u.destroy();
+    const S = struct {
+        var hits: u32 = 0;
+        fn bump(p: *u32) void {
+            p.* += 1;
+        }
+        const items = [_]ui.MenuItem{
+            .{ .label = "Plain", .on_press = .of(&hits, bump) },
+            .{ .label = "Described", .description = "Says more", .on_press = .of(&hits, bump) },
+        };
+        fn build(cx: *Context) Widget {
+            return cx.make(ui.SizedBox{ .width = 10, .height = 10 });
+        }
+    };
+    const app = Root(S.build){};
+    u.frame(600, 400, 0, app);
+    u.openMenu(u.root.?, .{ 20, 20 }, &S.items);
+    u.frame(600, 400, 1, app);
+    const root = u.menu_root.?;
+    const panel = root.child(0).child(0);
+    try testing.expectEqual(ui.menu.item_height + ui.menu.described_item_height + 2 * ui.menu.padding, panel.size.h);
+
+    // The description is under the label, in the same row.
+    const label = findLabel(root, "Described").?;
+    const description = findLabel(root, "Says more").?;
+    try testing.expect(description.position()[1] >= label.position()[1] + label.size.h);
+    try testing.expectEqual(label.position()[0], description.position()[0]);
+
+    // Pressing it (on its description too) does its action.
+    clickAt(u, middleOf(description));
+    try testing.expectEqual(@as(u32, 1), S.hits);
+    try testing.expect(u.menu == null);
+}
+
 test "menu items open submenus, which keys move in and out of, and dividers set items apart" {
     const u = try ui.WindowUi.createDefault(testing.allocator, testing.io);
     defer u.destroy();
