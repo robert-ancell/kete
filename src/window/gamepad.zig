@@ -401,7 +401,7 @@ pub const Mapping = struct {
                         if (v != m.axis_values[i]) {
                             m.axis_values[i] = v;
                             m.changed = true;
-                            out[n] = .{ .axis = .{ .axis = @enumFromInt(i), .value = v } };
+                            out[n] = .{ .axis = .{ .axis = @fromBackingInt(@intCast(i)), .value = v } };
                             n += 1;
                         }
                     };
@@ -422,7 +422,7 @@ pub const Mapping = struct {
     }
 
     fn button(m: *Mapping, b: Button, pressed: bool, value: f32, out: *[8]Change, n: usize) usize {
-        const i = @intFromEnum(b);
+        const i = @backingInt(b);
         if (m.pressed[i] == pressed and m.values[i] == value) return n;
         m.pressed[i] = pressed;
         m.values[i] = value;
@@ -453,7 +453,7 @@ fn buttonOf(code: u16) ?Button {
         btn_dpad_left => .left,
         btn_dpad_right => .right,
         btn_mode => .home,
-        btn_joystick...btn_joystick + 11 => @enumFromInt(code - btn_joystick),
+        btn_joystick...btn_joystick + 11 => @fromBackingInt(@intCast(code - btn_joystick)),
         else => null,
     };
 }
