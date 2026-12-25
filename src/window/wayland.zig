@@ -3333,11 +3333,17 @@ pub const WaylandWindow = struct {
     fn allocShmBuffer(w: *WaylandWindow, slot: *?Buffer, bw: u32, bh: u32, cw: u32, ch: u32, m_px: u32, s: u32, alpha: bool) !Buffer {
         const stride = bw * 4;
         const bytes: usize = @as(usize, stride) * @as(usize, bh);
-        const rc = linux.memfd_create("kete-shm", linux.MFD.CLOEXEC);
+        const rc = linux.memfd_create("kete-shm", linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING);
         if (linux.errno(rc) != .SUCCESS) return error.OutOfMemory;
         const fd: linux.fd_t = @intCast(rc);
         errdefer _ = linux.close(fd);
         if (linux.errno(linux.ftruncate(fd, @intCast(bytes))) != .SUCCESS) return error.OutOfMemory;
+        // The compositor maps these bytes and reads the window's pixels out
+        // of them. Were the file ever to shrink, that reading would land
+        // past its end and the compositor would take SIGBUS for it, so the
+        // size is sealed here and the file cannot get smaller again. The
+        // pixels stay writable: it is only the length that is settled.
+        if (linux.errno(linux.fcntl(fd, linux.F.ADD_SEALS, linux.F.SEAL_SHRINK)) != .SUCCESS) return error.OutOfMemory;
         const map_rc = linux.mmap(null, bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         if (linux.errno(map_rc) != .SUCCESS) return error.OutOfMemory;
         const pixels: []align(std.heap.page_size_min) u8 = @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(map_rc))[0..bytes];
